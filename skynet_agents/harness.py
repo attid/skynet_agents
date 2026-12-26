@@ -43,6 +43,10 @@ class HarnessInput:
     source: str  # webhook | schedule
     workdir: Path
     run_dir: Path
+    exec_id: str = ""  # this run's id: usage attribution and the proxy token's claim
+    user: str = (
+        "unknown"  # accounting key: the author of the message (Telegram ID), schedule, system
+    )
 
 
 @dataclass

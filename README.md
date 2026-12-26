@@ -14,7 +14,7 @@ Harness («навес») для внешних агентов Skynet: один �
 - [ ] спецификация (ТЗ) согласована — `docs/spec.md` v0.2 (черновик)
 - [x] **M1** навес без песа: приём задач, диспетчер, раннер, echo-харнесс, клиент API Skynet, Markdown → HTML, SQLite — `docs/plans/2026-12-26-m1.md`
 - [x] эмулятор Skynet по контракту + сквозной `just smoke` — `docs/plans/2026-12-26-mock-skynet.md`
-- [ ] **M2** пес: bwrap, LLM-прокси, egress-прокси
+- [x] **M2** пес: bwrap с двумя rw-монтированиями, LLM-прокси (ключ, fallback, usage, лимиты), egress-прокси, щуп, `just smoke-sandbox`, ADR 0002–0005 — `docs/plans/2026-12-26-m2.md`
 - [ ] **M3** харнесс за интерфейсом, инструменты Skynet, сессии, файлы
 - [ ] **M4** память и git-синхронизация
 - [ ] **M5** расписание, «запустить локально», Docker, CI, runbook
@@ -29,9 +29,9 @@ Harness («навес») для внешних агентов Skynet: один �
 | `docs/contracts/` | Контракт Skynet ↔ Harness (копия, только чтение) |
 | `docs/backlog.md`, `docs/plans/`, `docs/adr/` | Открытые вопросы, планы с критериями, решения |
 | `docs/runbooks/production.md` | Прод |
-| `skynet_agents/` | Код навеса (M1: app, dispatcher, runner, harness, agents, skynet, store, config) |
+| `skynet_agents/` | Код навеса: app, dispatcher, runner, harness, sandbox (bwrap), forwarder, proxy (LLM), egress, probe, agents, skynet, store, config |
 | `agents/` | Файлы агентов: `agents/<agent_id>/` на каждого и шаблон `_template/` |
-| `skynet_agents/testing/`, `scripts/mock_skynet.py` | Эмулятор Skynet по контракту: в тестах и отдельным процессом (`just mock`) |
+| `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | Эмулятор Skynet по контракту и мок-роутер OpenAI: в тестах и отдельными процессами (`just mock`, `just mock-router`) |
 | `justfile` | Операционные команды (`just`, `just lint`, `just test`, `just smoke`) |
 | `.env.example` | Env template (имена — черновик до M1) |
 
@@ -44,6 +44,7 @@ mkdir -p agents/vasya && cp agents/_template/config.json agents/vasya/config.jso
 just                             # список рецептов
 just check                       # lint + 55 тестов на эмуляторе Skynet, без сети
 just smoke                       # сквозной: настоящий процесс навеса против процесса эмулятора
+just smoke-sandbox               # настоящий bwrap: щуп в песе -> прокси -> мок-роутер (нужен bwrap)
 just mock --agent vasya=-1001800264199 --log data/mock.jsonl   # эмулятор Skynet на :18082 для ручных запусков
 just run                         # навес на LISTEN_API; URL указать в записи агента в Skynet
 ```

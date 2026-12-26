@@ -70,6 +70,11 @@ async def run_task(
             source=task.source,
             workdir=workdir,
             run_dir=run_dir,
+            exec_id=task.exec_id,
+            user=str(
+                (task.author or {}).get("user_id")
+                or ("schedule" if task.source == "schedule" else "unknown")
+            ),
         )
         (run_dir / "task.md").write_text(format_task(inp), encoding="utf-8")
         try:

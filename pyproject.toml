@@ -36,4 +36,7 @@ packages = ["skynet_agents"]
 testpaths = ["tests"]
 addopts = "-q -m 'not e2e'"
 pythonpath = ["."]
-markers = ["e2e: real processes on localhost (just smoke)"]
+markers = [
+    "e2e: real processes on localhost (just smoke)",
+    "sandbox: the real bubblewrap on this host (just smoke-sandbox)",
+]

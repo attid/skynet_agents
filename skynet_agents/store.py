@@ -1,4 +1,5 @@
-"""SQLite store: runs and outgoing messages. Migrations by PRAGMA user_version; schema only here."""
+"""SQLite store: runs, outgoing messages, LLM usage. Migrations by PRAGMA user_version; no schema
+outside this file."""
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCHEMA = """
+SCHEMA_1 = """
 CREATE TABLE runs (
     request_id TEXT PRIMARY KEY,
     exec_id TEXT NOT NULL UNIQUE,
@@ -35,6 +36,30 @@ CREATE TABLE messages_out (
 );
 """
 
+SCHEMA_2 = """
+CREATE TABLE usage (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    agent TEXT NOT NULL,
+    user TEXT NOT NULL,
+    exec_id TEXT NOT NULL,
+    model TEXT,
+    status TEXT NOT NULL,
+    latency_ms INTEGER,
+    ttfb_ms INTEGER,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    cached_tokens INTEGER,
+    cost_micro INTEGER,
+    usage_source TEXT,
+    raw_json TEXT
+);
+CREATE INDEX usage_user_ts ON usage(user, ts);
+CREATE INDEX usage_exec ON usage(exec_id);
+"""
+
+MIGRATIONS = ((1, SCHEMA_1), (2, SCHEMA_2))
+
 
 class Store:
     def __init__(self, path: Path) -> None:
@@ -44,10 +69,11 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version < 1:
-            with self._db:
-                self._db.executescript(SCHEMA)
-                self._db.execute("PRAGMA user_version=1")
+        for target, schema in MIGRATIONS:
+            if version < target:
+                with self._db:
+                    self._db.executescript(schema)
+                    self._db.execute(f"PRAGMA user_version={target}")
 
     def close(self) -> None:
         with self._lock:
@@ -150,3 +176,56 @@ class Store:
                 "SELECT status, COUNT(*) AS n FROM messages_out GROUP BY status"
             ).fetchall()
         return {r["status"]: r["n"] for r in rows}
+
+    # -- usage (the LLM proxy writes here) -------------------------------------------
+    def record_usage(self, row: dict[str, Any]) -> None:
+        keys = (
+            "ts",
+            "agent",
+            "user",
+            "exec_id",
+            "model",
+            "status",
+            "latency_ms",
+            "ttfb_ms",
+            "prompt_tokens",
+            "completion_tokens",
+            "cached_tokens",
+            "cost_micro",
+            "usage_source",
+            "raw_json",
+        )
+        with self._lock, self._db:
+            self._db.execute(
+                f"INSERT INTO usage ({', '.join(keys)}) VALUES ({', '.join('?' * len(keys))})",
+                tuple(row.get(k) for k in keys),
+            )
+
+    def user_cost_since(self, user: str, since: float) -> tuple[int, float | None]:
+        """(micro-USD spent by the user since `since`, ts of their oldest call in the window)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(SUM(cost_micro), 0) AS spent, MIN(ts) AS oldest FROM usage "
+                "WHERE user = ? AND ts >= ?",
+                (user, since),
+            ).fetchone()
+        return int(row["spent"] or 0), row["oldest"]
+
+    def exec_spend(self, exec_id: str) -> tuple[int, int]:
+        """(calls, micro-USD) of one run."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(cost_micro), 0) AS spent FROM usage "
+                "WHERE exec_id = ?",
+                (exec_id,),
+            ).fetchone()
+        return int(row["n"] or 0), int(row["spent"] or 0)
+
+    def usage_totals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT model, status, COUNT(*) AS calls, SUM(prompt_tokens) AS prompt_tokens, "
+                "SUM(completion_tokens) AS completion_tokens, SUM(cost_micro) AS cost_micro "
+                "FROM usage GROUP BY model, status ORDER BY calls DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]

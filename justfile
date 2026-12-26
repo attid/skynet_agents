@@ -40,9 +40,17 @@ mock *args:
 smoke:
     uv run --group dev pytest -q -m e2e tests/test_e2e.py
 
+# The real bubble on this host: the probe in bwrap -> forwarder -> LLM proxy -> mock router; egress
+# denies loopback; the whole навес answers with the probe's report. Needs bwrap (fail-closed otherwise).
+smoke-sandbox:
+    @command -v bwrap >/dev/null || { echo "bwrap (bubblewrap) is not installed: no run without isolation" >&2; exit 2; }
+    uv run --group dev pytest -q -m sandbox tests/test_sandbox_smoke.py
+
+# Mock OpenAI-compatible router as a process (for manual runs against the LLM proxy)
+mock-router *args:
+    uv run python scripts/mock_upstream.py {{args}}
+
 # --- planned (appear with their milestone; see docs/spec.md §5) ---
-# mock-router: OpenAI-compatible mock LLM router — M2
-# smoke:  harness in bwrap -> proxy -> egress -> mocks — M2
 # build:  docker image — M5
 
 # --- cleanup ---

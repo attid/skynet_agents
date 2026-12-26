@@ -1,17 +1,21 @@
-"""FastAPI app: POST /v1/messages (Skynet -> навес), /health, /stats; the dispatcher lives in the
-lifespan. Intake per the contract: Bearer first (401), body (400), known agent (403), one task once
-per request_id, 202 within seconds, the work runs asynchronously."""
+"""FastAPI app: POST /v1/messages (Skynet -> навес), /health, /stats; the dispatcher, the LLM proxy
+and the egress proxy live in the lifespan. Intake per the contract: Bearer first (401), body (400),
+known agent (403), one task once per request_id, 202 within seconds, work runs asynchronously."""
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -20,7 +24,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from .agents import AgentConfigError, AgentRegistry
 from .config import Settings
 from .dispatcher import Dispatcher, RunTask
+from .egress import EgressProxy
 from .harness import EchoHarness, Harness
+from .probe import ProbeHarness
+from .proxy import TokenMinter, create_proxy_app, make_upstream_client
 from .runner import run_task
 from .skynet import ChatCache, SkynetClient
 from .store import Store
@@ -80,10 +87,42 @@ def _error(status: int, code: str, **extra: Any) -> JSONResponse:
     return JSONResponse({"ok": False, "error": code, **extra}, status_code=status)
 
 
-def build_harness(settings: Settings) -> Harness:
+def build_harness(
+    settings: Settings,
+    minter: TokenMinter,
+    *,
+    uds_llm: Path | None,
+    uds_net: Path | None,
+    probe_api: str | None = None,
+) -> Harness:
     if settings.harness == "echo":
         return EchoHarness()
-    raise ValueError(f"unknown harness {settings.harness!r} (echo; pi arrives in M3)")
+    if settings.harness == "probe":
+        if not uds_llm:
+            raise RuntimeError("the probe harness needs PROXY_UDS (the LLM proxy socket)")
+        return ProbeHarness(
+            settings,
+            minter,
+            uds_llm=uds_llm,
+            uds_net=uds_net,
+            api=probe_api or settings.listen_api,
+        )
+    raise ValueError(f"unknown harness {settings.harness!r} (echo | probe; pi arrives in M3)")
+
+
+async def _serve_proxy(app: Any, uds: Path) -> tuple[asyncio.Task[None], uvicorn.Server]:
+    if uds.exists():
+        uds.unlink()
+    uds.parent.mkdir(parents=True, exist_ok=True)
+    cfg = uvicorn.Config(app, uds=str(uds), log_level="warning", lifespan="off", access_log=False)
+    server = uvicorn.Server(cfg)
+    task = asyncio.create_task(server.serve(), name="proxy-server")
+    for _ in range(100):  # wait for the socket
+        if uds.exists():
+            break
+        await asyncio.sleep(0.05)
+    os.chmod(uds, 0o660)
+    return task, server
 
 
 def create_app(
@@ -91,6 +130,7 @@ def create_app(
     *,
     http_client: httpx.AsyncClient | None = None,
     harness: Harness | None = None,
+    upstream_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     logging.basicConfig(
@@ -106,11 +146,16 @@ def create_app(
     except AgentConfigError as e:
         raise RuntimeError(str(e)) from e
     log.info("agents: %s", ", ".join(agents) or "(none)")
-    harness = harness or build_harness(settings)
     expected = f"Bearer {settings.agents_auth_token}"
+    uds = Path(settings.proxy_uds) if settings.proxy_uds else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if settings.needs_sandbox() and uds is None:
+            raise RuntimeError(
+                f"harness {settings.harness!r} needs PROXY_UDS: no run without the proxy"
+            )
+        minter = TokenMinter()
         http = http_client or httpx.AsyncClient(timeout=settings.skynet_timeout)
         client = SkynetClient(
             settings.skynet_api_url,
@@ -119,6 +164,30 @@ def create_app(
             retries=settings.publish_retries,
         )
         chats = ChatCache(client)
+        proxy_task = proxy_server = upstream = egress = None
+        if uds is not None:  # the proxy first: the sandbox needs its socket
+            if not (settings.llm_base_url and settings.llm_api_key and settings.llm_models):
+                raise RuntimeError(
+                    "PROXY_UDS needs LLM_BASE_URL, LLM_API_KEY and LLM_MODELS in .env"
+                )
+            upstream = make_upstream_client(settings, upstream_transport)
+            proxy_app = create_proxy_app(settings, store, minter, upstream)
+            proxy_task, proxy_server = await _serve_proxy(proxy_app, uds)
+            log.info(
+                "llm proxy on %s -> %s (models: %s)",
+                uds,
+                settings.llm_base_url,
+                settings.llm_models,
+            )
+        uds_net = settings.egress_uds
+        if (
+            uds_net is not None and settings.needs_sandbox()
+        ):  # internet for the sandbox, internal denied
+            egress = EgressProxy(uds_net)
+            await egress.serve()
+        run_harness = harness or build_harness(
+            settings, minter, uds_llm=uds, uds_net=egress.uds if egress else None
+        )
 
         async def run_once(task: RunTask) -> str:
             return await run_task(
@@ -127,19 +196,28 @@ def create_app(
                 store=store,
                 settings=settings,
                 registry=registry,
-                harness=harness,
+                harness=run_harness,
                 chats=chats,
             )
 
         dispatcher = Dispatcher(run_once, max_concurrent=settings.max_concurrent_runs)
         app.state.dispatcher = dispatcher
         app.state.client = client
+        app.state.egress = egress
+        app.state.harness = run_harness
         try:
             yield
         finally:
             left = await dispatcher.drain()
             for t in left:  # accepted but never started: say so, do not leave them "running"
                 store.finish_run(t.exec_id, status="dropped", error="shutdown before start")
+            if egress is not None:
+                await egress.stop()
+            if proxy_server is not None:
+                proxy_server.should_exit = True
+                await proxy_task
+            if upstream is not None:
+                await upstream.aclose()
             if http_client is None:
                 await http.aclose()
             store.close()
@@ -204,14 +282,17 @@ def create_app(
     @app.get("/stats")
     async def stats(request: Request) -> dict[str, Any]:
         dispatcher: Dispatcher = request.app.state.dispatcher
+        egress: EgressProxy | None = getattr(request.app.state, "egress", None)
         return {
             "agents": sorted(a.agent_id for a in registry.all()),
             "runs": store.runs_by_status(),
             "messages_out": store.messages_by_status(),
+            "usage": store.usage_totals(),
             "errors": store.recent_errors(),
             "queue": dispatcher.queues(),
             "active": dispatcher.active,
-            "harness": harness.name,
+            "harness": getattr(request.app.state, "harness", None).name,
+            "egress": egress.counters.as_dict() if egress else None,
         }
 
     return app
