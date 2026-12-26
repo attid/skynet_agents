@@ -226,13 +226,7 @@ async def test_transport_failure_after_retries_ends_the_run(settings, fake) -> N
 
 @run_async
 async def test_unreachable_chats_endpoint_does_not_break_the_run(settings, fake) -> None:  # type: ignore[no-untyped-def]
-    class ChatsDead(FakeSkynet):
-        def handle(self, request):  # type: ignore[no-untyped-def]
-            if request.url.path == "/agent/v1/chats":
-                raise httpx.ConnectError("down")
-            return super().handle(request)
-
-    fake.__class__ = ChatsDead
+    fake.mock.fail_chats = 1  # the first /chats call never gets an answer
     status, store = await run(settings, fake)
     assert status == "posted"
     assert "USDM" not in fake.published[0]["text"]  # no title: the header fell back to the id

@@ -57,9 +57,9 @@
 ```bash
 just lint          # ruff check skynet_agents tests scripts
 just test          # pytest без сети; exit code без пайпов (или set -o pipefail)
-just smoke         # харнесс в bwrap -> прокси -> egress -> моки (при изменениях песа/сети/прокси)
+just smoke         # настоящий процесс навеса против эмулятора Skynet (при изменениях приёма, публикаций, остановки)
 ```
 
-Пока кода нет (см. `docs/architecture.md`), рецепты — заготовки: наполняются вместе с первым кодом.
+Живые пробы против настоящего Skynet — только на проде и по команде владельца (`just probe`).
 
 Без `just` — те же команды через `uv run …` (см. `justfile`).

@@ -1,6 +1,6 @@
-"""Fixtures: a fake Skynet behind httpx.MockTransport (shapes and codes of
-docs/contracts/skynet-agent-api.md), a temporary agents/ directory with two agents, settings, and
-the app wired to the fake. Async tests run without pytest-asyncio (`run_async`)."""
+"""Fixtures: the mock Skynet (skynet_agents/testing/mock_skynet.py — the shapes and codes of
+docs/contracts/skynet-agent-api.md) over httpx.ASGITransport, a temporary agents/ directory with
+two agents, settings, and the app wired to the mock. Async tests run without pytest-asyncio."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import pytest
 from skynet_agents.app import create_app
 from skynet_agents.config import Settings
 from skynet_agents.dispatcher import RunTask
+from skynet_agents.testing.mock_skynet import MockSkynet
 
 TOKEN = "test-token"
 CHAT = -1001800264199
@@ -35,60 +36,40 @@ def run_async(test: Callable[..., Any]) -> Callable[..., Any]:
 
 
 class FakeSkynet:
-    """Chats and text publishing in the contract's order: bearer -> validate -> reserve the
-    delivery key -> deliver. `next_responses` scripts what the delivery does (a Response or a
-    transport Exception); a 5xx or an exception after reservation makes the retry a `duplicate`."""
+    """The shared mock (skynet_agents.testing.mock_skynet) with the helpers the tests use. Chats
+    and publishing follow the contract's order: bearer -> validate -> reserve the delivery key ->
+    deliver. `next_responses` scripts what a delivery does (an httpx.Response or a transport
+    Exception); a 5xx or an exception after reservation makes the retry a `duplicate`."""
 
     def __init__(self, token: str = TOKEN) -> None:
-        self.token = token
-        self.chats: dict[str, list[dict[str, Any]]] = {}
-        self.published: list[dict[str, Any]] = []  # bodies that got 200 ok
-        self.requests: list[httpx.Request] = []
-        self.next_responses: list[httpx.Response | Exception] = []
-        self._reserved: set[tuple[str, str]] = set()
+        self.mock = MockSkynet(token=token)
+        self.app = self.mock.app()
 
-    def transport(self) -> httpx.MockTransport:
-        return httpx.MockTransport(self.handle)
+    @property
+    def chats(self) -> dict[str, list[dict[str, Any]]]:
+        return self.mock.chats
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        if request.headers.get("authorization") != f"Bearer {self.token}":
-            return httpx.Response(401, json={"ok": False, "error": "unauthorized"})
-        path = request.url.path
-        if request.method == "GET" and path == "/agent/v1/chats":
-            agent = request.url.params.get("agent") or ""
-            if agent not in self.chats:
-                return httpx.Response(403, json={"ok": False, "error": "agent_forbidden"})
-            return httpx.Response(200, json={"chats": self.chats[agent]})
-        if request.method == "POST" and path == "/agent/v1/messages":
-            return self._publish(request, json.loads(request.content))
-        return httpx.Response(404, json={"ok": False, "error": "invalid_request"})
+    @property
+    def published(self) -> list[dict[str, Any]]:
+        return self.mock.published
 
-    def _publish(self, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
-        if not body.get("text") or len(body["text"]) > 16_000:
-            return httpx.Response(400, json={"ok": False, "error": "text_too_long"})
-        scripted = self.next_responses[0] if self.next_responses else None
-        if isinstance(scripted, httpx.Response) and scripted.status_code < 500:
-            self.next_responses.pop(0)  # refused before any reservation
-            return scripted
-        key = (body["agent"], body["message_id"])
-        if key in self._reserved:
-            return httpx.Response(200, json={"ok": False, "duplicate": True})
-        self._reserved.add(key)
-        if scripted is not None:
-            self.next_responses.pop(0)
-            if isinstance(scripted, Exception):
-                self._reserved.discard(key)  # the request never reached Skynet
-                raise scripted
-            return scripted
-        self.published.append(body)
-        return httpx.Response(
-            200,
-            json={"ok": True, "message_id": 699 + len(self.published), "chat_id": body["chat_id"]},
-        )
+    @property
+    def requests(self) -> list[httpx.Request]:
+        return self.mock.requests
+
+    @property
+    def next_responses(self) -> list[httpx.Response | Exception]:
+        return self.mock.next_responses
+
+    @next_responses.setter
+    def next_responses(self, value: list[httpx.Response | Exception]) -> None:
+        self.mock.next_responses = value
+
+    def transport(self) -> httpx.ASGITransport:
+        return httpx.ASGITransport(app=self.app)
 
     def bodies(self) -> list[dict[str, Any]]:
-        return [json.loads(r.content) for r in self.requests if r.method == "POST"]
+        return self.mock.bodies()
 
 
 @pytest.fixture

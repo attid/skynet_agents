@@ -32,8 +32,16 @@ run:
 probe agent *args:
     uv run python scripts/probe_skynet.py {{agent}} {{args}}
 
+# Mock Skynet as a process (the agents API of the contract on a real port; see scripts/mock_skynet.py --help)
+mock *args:
+    uv run python scripts/mock_skynet.py {{args}}
+
+# End to end: the real навес process against the mock Skynet process (intake, answers, retries, shutdown)
+smoke:
+    uv run --group dev pytest -q -m e2e tests/test_e2e.py
+
 # --- planned (appear with their milestone; see docs/spec.md §5) ---
-# mock:   mock Skynet API + OpenAI-compatible mock router — M2
+# mock-router: OpenAI-compatible mock LLM router — M2
 # smoke:  harness in bwrap -> proxy -> egress -> mocks — M2
 # build:  docker image — M5
 

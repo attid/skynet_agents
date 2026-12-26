@@ -85,10 +85,12 @@
 
 ## 6) Проверка внешних контрактов
 
-Mock (`scripts/mock_skynet.py`, `scripts/mock_upstream.py`) разрешён для механики, но не является доказательством
-реальной интеграции. Для Skynet, харнесса, bwrap, Docker, роутера успешный путь должен иметь integration/smoke-проверку:
-`scripts/smoke_bubble.py` (пес целиком на моках), `scripts/probe_skynet.py` (живой API в тестовом чате владельца),
-`docker compose run … bwrap-ok` (прод). Если реальная система недоступна — назвать непройденную проверку явно.
+Эмулятор Skynet (`skynet_agents/testing/mock_skynet.py` — тот же код в тестах и в процессе
+`scripts/mock_skynet.py`) разрешён для механики, но не является доказательством реальной интеграции.
+Успешный путь должен иметь smoke-проверку: `just smoke` (настоящий процесс навеса против процесса
+эмулятора), `scripts/smoke_bubble.py` (пес целиком на моках — M2), `docker compose run … bwrap-ok`
+(прод — M5). Живая проба против настоящего Skynet — только на проде и только владельцем
+(`scripts/probe_skynet.py`). Если реальную систему нельзя запустить — назвать непройденную проверку явно.
 
 ## 7) Definition of Done
 

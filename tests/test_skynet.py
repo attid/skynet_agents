@@ -13,6 +13,7 @@ from .conftest import TOKEN, FakeSkynet, run_async
 def client_for(
     fake: FakeSkynet, retries: int = 2, token: str = TOKEN
 ) -> tuple[SkynetClient, httpx.AsyncClient]:
+    fake.chats.setdefault("alpha", [{"chat_id": -1, "title": "T"}])  # the agent's allowed group
     http = httpx.AsyncClient(transport=fake.transport())
     return SkynetClient("http://skynet.test", token, http, retries=retries), http
 

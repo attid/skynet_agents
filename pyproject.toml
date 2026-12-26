@@ -34,5 +34,6 @@ packages = ["skynet_agents"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not e2e'"
 pythonpath = ["."]
+markers = ["e2e: real processes on localhost (just smoke)"]

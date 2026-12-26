@@ -31,7 +31,8 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 | **store** | `skynet_agents/store.py` | SQLite WAL, миграция по `PRAGMA user_version`; `runs(request_id PK, exec_id, agent, chat_id, thread_id, source, status, started, finished, error)`, `messages_out(message_id PK, …, kind, status, telegram_message_id, error)` |
 | **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует |
 | **вход** | `skynet_agents/__main__.py` | `python -m skynet_agents` → uvicorn на `LISTEN_API` |
-| **проба** | `scripts/probe_skynet.py` | живой `chats` и одна публикация в тестовый чат (`--chat-id`), только по команде владельца |
+| **эмулятор** | `skynet_agents/testing/mock_skynet.py`, `scripts/mock_skynet.py` | API агента по контракту (chats, текст, файлы, история, скачивание, отладочные `/__mock/*`, внедрение сбоев) — ASGI-приложение для тестов и отдельный процесс для `just smoke`; навес его не импортирует |
+| **проба** | `scripts/probe_skynet.py` | живой `chats` и одна публикация в чат (`--chat-id`) — только на проде, владельцем |
 
 ## 3. Поток прогона
 
@@ -58,8 +59,10 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 
 ## 6. Проверки
 
-`just lint`, `just test` (44 теста без сети: мок Skynet в `tests/conftest.py`), `ruff format --check`.
-Живая проба — `just probe <agent> --chat-id <id>` по команде владельца, когда этап 1 готов в Skynet.
+`just lint`, `just test` (55 тестов без сети: эмулятор в процессе через `httpx.ASGITransport`), `ruff format --check`,
+`just smoke` (6 сквозных: настоящий процесс навеса против процесса эмулятора на localhost — приём, ответ,
+повтор, отказ разметки, сбой доставки, недоступный Skynet, `SIGTERM`). Мок доказывает механику, не
+интеграцию: живая проба против настоящего Skynet — только на проде, владельцем (`just probe <agent> --chat-id <id>`).
 
 ## 7. Чего нет (следующие этапы — `spec.md` §5)
 
