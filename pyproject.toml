@@ -39,4 +39,5 @@ pythonpath = ["."]
 markers = [
     "e2e: real processes on localhost (just smoke)",
     "sandbox: the real bubblewrap on this host (just smoke-sandbox)",
+    "pi: the real pi inside the real bubble (just smoke-pi)",
 ]

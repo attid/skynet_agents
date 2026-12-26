@@ -1,4 +1,5 @@
-"""One run end to end against the fake Skynet: echo harness, reply guarantee, parts, retries."""
+"""One run end to end against the fake Skynet: echo harness, reply guarantee, parts, retries,
+files in and out, the final-text rule after a sent message, the `limit` status."""
 
 from __future__ import annotations
 
@@ -230,3 +231,183 @@ async def test_unreachable_chats_endpoint_does_not_break_the_run(settings, fake)
     status, store = await run(settings, fake)
     assert status == "posted"
     assert "USDM" not in fake.published[0]["text"]  # no title: the header fell back to the id
+
+
+# -- M3: tools, files, limits --------------------------------------------------------------
+
+
+class OutboxHarness:
+    """Answers and leaves files in the outbox, as a sandboxed agent would."""
+
+    name = "outbox"
+
+    def __init__(self, text: str, names: list[str]) -> None:
+        self.text, self.names = text, names
+
+    async def run(self, inp: HarnessInput) -> HarnessOutput:
+        assert inp.outbox is not None
+        for n in self.names:
+            (inp.outbox / n).write_text(f"content of {n}")
+        return HarnessOutput(text=self.text)
+
+
+class SentThenShort:
+    name = "sent"
+
+    def __init__(self, text: str, sent: int = 1) -> None:
+        self.text, self.sent = text, sent
+
+    async def run(self, inp: HarnessInput) -> HarnessOutput:
+        return HarnessOutput(text=self.text, sent_messages=self.sent)
+
+
+class LimitHarness:
+    name = "limit"
+
+    async def run(self, inp: HarnessInput) -> HarnessOutput:
+        from skynet_agents.harness import HarnessLimit
+
+        raise HarnessLimit("HTTP 429: limit_reached")
+
+
+@run_async
+async def test_outbox_files_follow_the_text(settings, fake, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    status, store = await run(
+        settings, fake, harness=OutboxHarness("Вот **отчёт**", ["b.txt", "a.png"])
+    )
+    assert status == "posted"
+    pub = fake.published
+    assert [("kind" in p) for p in pub] == [False, True, True]  # text, then two files
+    assert pub[0]["text"].startswith("Вот <b>отчёт</b>") and pub[0]["reply_to_message_id"] == 456
+    assert "kind" not in pub[0] and [p["kind"] for p in pub[1:]] == ["photo", "document"]  # by name
+    assert [p["caption"] for p in pub[1:]] == ["a.png", "b.txt"]  # name order, after the text
+    assert all("reply_to_message_id" not in p for p in pub[1:])
+    assert fake.mock.files["mockfile1"]["data"] == b"content of a.png"
+    assert [m["kind"] for m in store.messages_for(make_task().request_id)] == [
+        "html",
+        "file",
+        "file",
+    ]
+
+
+@run_async
+async def test_inbox_attachments_are_fetched_for_the_agent(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    fake.mock.files["F1"] = {"chat_id": -1001800264199, "data": b"%PDF", "mime": "application/pdf"}
+    att = {
+        "type": "document",
+        "file_id": "F1",
+        "file_unique_id": "u1",
+        "name": "reg.pdf",
+        "size": 4,
+    }
+    missing = {"type": "photo", "file_id": "nope", "file_unique_id": "u2", "name": None}
+    task = make_task(attachments=[att, missing])
+    status, _ = await run(settings, fake, task=task)
+    assert status == "posted"  # a file that cannot be fetched is not a failed run
+    inbox = settings.data_dir / "runs" / task.exec_id / "inbox" / "reg.pdf"
+    assert inbox.read_bytes() == b"%PDF"
+    task_md = (settings.data_dir / "runs" / task.exec_id / "task.md").read_text()
+    assert "`/session/inbox/reg.pdf` (reg.pdf, 4 B, application/pdf)" in task_md
+    assert "не скачан (file_forbidden)" in task_md
+    echo = fake.published[0]["text"]
+    assert "reg.pdf" in echo and "u2" in echo
+
+
+@run_async
+async def test_album_is_fetched_through_history(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    fake.mock.files["A1"] = {"chat_id": -1001800264199, "data": b"1", "mime": "image/jpeg"}
+    fake.mock.files["A2"] = {"chat_id": -1001800264199, "data": b"22", "mime": "image/jpeg"}
+    fake.mock.archive[-1001800264199] = [
+        {
+            "message_id": 1,
+            "date": "2026-12-26T10:00:00Z",
+            "media_group_id": "987",
+            "attachments": [{"type": "photo", "file_id": "A1", "file_unique_id": "a"}],
+        },
+        {
+            "message_id": 2,
+            "date": "2026-12-26T10:00:01Z",
+            "media_group_id": "987",
+            "attachments": [{"type": "photo", "file_id": "A2", "file_unique_id": "b"}],
+        },
+        {
+            "message_id": 3,
+            "date": "2026-12-26T10:00:02Z",
+            "media_group_id": "other",
+            "attachments": [{"type": "photo", "file_id": "A2", "file_unique_id": "b"}],
+        },
+    ]
+    task = make_task(text="", media_group_id="987", attachments=[])
+    status, _ = await run(settings, fake, task=task)
+    assert status == "posted"
+    inbox = settings.data_dir / "runs" / task.exec_id / "inbox"
+    assert sorted(p.name for p in inbox.iterdir()) == ["A1", "A2"]  # unnamed: the id is the name
+    assert any(
+        r.url.path == "/agent/v1/history" and r.url.params["media_group_id"] == "987"
+        for r in fake.requests
+    )
+
+
+@run_async
+async def test_short_final_after_a_sent_message_is_not_published(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    status, _ = await run(settings, fake, harness=SentThenShort("Готово."))
+    assert status == "posted" and fake.published == []
+
+
+@run_async
+async def test_empty_final_after_a_sent_message_is_posted(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    status, _ = await run(settings, fake, harness=SentThenShort("  "))
+    assert status == "posted" and fake.published == []
+
+
+@run_async
+async def test_long_final_after_a_sent_message_is_published_without_the_anchor(
+    settings,
+    fake,  # type: ignore[no-untyped-def]
+) -> None:
+    text = "Сводка по вопросу: " + "деталь " * 30
+    status, _ = await run(settings, fake, harness=SentThenShort(text))
+    assert status == "posted" and len(fake.published) == 1
+    assert (
+        "reply_to_message_id" not in fake.published[0]
+    )  # the first message of the run was the tool's
+
+
+@run_async
+async def test_link_in_a_short_final_is_kept(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    status, _ = await run(
+        settings, fake, harness=SentThenShort("[файл](https://example.org/x.pdf)")
+    )
+    assert status == "posted" and len(fake.published) == 1
+
+
+@run_async
+async def test_harness_limit_is_its_own_status(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    status, store = await run(settings, fake, harness=LimitHarness())
+    assert status == "limit"
+    assert fake.published[0]["text"] == "Альфа: не смог ответить."
+    assert store.get_run(make_task().request_id)["error"].startswith("limit:")
+
+
+@run_async
+async def test_oversized_outbox_only_still_answers(settings, fake, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import skynet_agents.runner as runner
+    from skynet_agents import harness as h
+
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"0" * (11 * 1024 * 1024))
+
+    class BigOnly:
+        name = "big"
+
+        async def run(self, inp: h.HarnessInput) -> h.HarnessOutput:
+            (inp.outbox / "big.bin").write_bytes(big.read_bytes())
+            return HarnessOutput(text="")
+
+    monkey_size = runner.MAX_FILE_BYTES
+    try:
+        status, store = await run(settings, fake, harness=BigOnly())
+    finally:
+        assert runner.MAX_FILE_BYTES == monkey_size
+    assert status == "error" and fake.published[0]["text"].startswith("Альфа:")
+    assert store.get_run(make_task().request_id)["error"] == "nothing was published"

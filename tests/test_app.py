@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
+from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 
 from skynet_agents.app import create_app
@@ -161,3 +164,59 @@ def test_settings_require_token(monkeypatch) -> None:  # type: ignore[no-untyped
 
 def test_create_app_types(app: FastAPI) -> None:
     assert app.title == "skynet_agents"
+
+
+# -- M3: retention and the pi wiring ------------------------------------------------------
+
+
+def test_prune_artifacts_keeps_recent_runs_and_live_sessions(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from skynet_agents.app import prune_artifacts
+
+    old_run, new_run = tmp_path / "runs" / "old", tmp_path / "runs" / "new"
+    for d, age in ((old_run, 20 * 86400), (new_run, 3600)):
+        d.mkdir(parents=True)
+        f = d / "stderr.log"
+        f.write_text("x")
+        os.utime(f, (time.time() - age, time.time() - age))
+    archive = tmp_path / "sessions" / "alpha" / "archive"
+    archive.mkdir(parents=True)
+    for name, age in (("old.jsonl", 20 * 86400), ("fresh.jsonl", 3600)):
+        f = archive / name
+        f.write_text("{}")
+        os.utime(f, (time.time() - age, time.time() - age))
+    live = tmp_path / "sessions" / "alpha" / "2026_c-1.jsonl"
+    live.write_text("{}")
+    os.utime(live, (time.time() - 40 * 86400,) * 2)
+    removed = prune_artifacts(tmp_path, 14)
+    assert removed == {"runs": 1, "sessions": 1}
+    assert not old_run.exists() and new_run.exists()
+    assert not (archive / "old.jsonl").exists() and (archive / "fresh.jsonl").exists()
+    assert live.exists()  # a live session is never pruned, however old
+
+
+@run_async
+async def test_pi_harness_without_pi_is_refused_at_startup(
+    settings,
+    fake,
+    tmp_path,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    import skynet_agents.config as config
+
+    monkeypatch.setattr(config.shutil, "which", lambda name: None)
+    monkeypatch.setattr(config, "discover_pi_package_dir", lambda: None)
+    s = dataclasses.replace(
+        settings,
+        harness="pi",
+        proxy_uds=str(tmp_path / "p.sock"),
+        llm_base_url="http://u/v1",
+        llm_api_key="k",
+        llm_models=("m",),  # noqa: E231
+    )
+    app = create_app(s, http_client=_http(fake))
+    with pytest.raises(RuntimeError, match="pi harness needs node"):
+        async with running(app):
+            pass

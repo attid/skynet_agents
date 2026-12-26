@@ -58,7 +58,11 @@ CREATE INDEX usage_user_ts ON usage(user, ts);
 CREATE INDEX usage_exec ON usage(exec_id);
 """
 
-MIGRATIONS = ((1, SCHEMA_1), (2, SCHEMA_2))
+SCHEMA_3 = """
+ALTER TABLE runs ADD COLUMN session TEXT;
+"""
+
+MIGRATIONS = ((1, SCHEMA_1), (2, SCHEMA_2), (3, SCHEMA_3))
 
 
 class Store:
@@ -108,6 +112,11 @@ class Store:
                 "UPDATE runs SET status = ?, finished = ?, error = ? WHERE exec_id = ?",
                 (status, finished or time.time(), error, exec_id),
             )
+
+    def set_run_session(self, exec_id: str, session_id: str) -> None:
+        """Which pi session (per agent + chat) the run continued."""
+        with self._lock, self._db:
+            self._db.execute("UPDATE runs SET session = ? WHERE exec_id = ?", (session_id, exec_id))
 
     def runs_by_status(self) -> dict[str, int]:
         with self._lock:

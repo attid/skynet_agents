@@ -59,6 +59,7 @@ just lint          # ruff check skynet_agents tests scripts
 just test          # pytest без сети; exit code без пайпов (или set -o pipefail)
 just smoke         # настоящий процесс навеса против эмулятора Skynet (при изменениях приёма, публикаций, остановки)
 just smoke-sandbox # настоящий bwrap: щуп в песе -> прокси -> мок-роутер (при изменениях песа/сети/прокси)
+just smoke-pi      # настоящий pi в настоящем bwrap: ответ, мост инструментов, сессия (при изменениях pi/моста)
 ```
 
 Живые пробы против настоящего Skynet — только на проде и по команде владельца (`just probe`).

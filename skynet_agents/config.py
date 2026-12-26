@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +33,44 @@ def _python_dir() -> Path:
     """The real interpreter's directory tree (the venv's python is a symlink into it): bound
     read-only into the sandbox so stdlib-only programs run there."""
     return Path(sys.executable).resolve().parent.parent
+
+
+def _node_dir(node: Path | None) -> Path | None:
+    """The node installation directory (.../v24.19.0/bin/node -> .../v24.19.0)."""
+    return node.resolve().parent.parent if node else None
+
+
+def default_runtime_paths(pi_dir: Path | None, node: Path | None) -> tuple[Path, ...]:
+    paths = [_python_dir()]
+    for p in (_node_dir(node), pi_dir):
+        if p is not None and p not in paths:
+            paths.append(p)
+    return tuple(paths)
+
+
+def _pi_dir(raw: str) -> Path | None:
+    return Path(raw.strip()).resolve() if raw.strip() else None
+
+
+def discover_pi_package_dir() -> Path | None:
+    """Where pi's package lives, when PI_PACKAGE_DIR is not set: the managed install
+    (~/.pi/agent/install/current-version) or an npm global install (the pi bin symlink)."""
+    agent = Path.home() / ".pi" / "agent"
+    current = agent / "install" / "current-version"
+    try:
+        if current.is_file():
+            release = agent / "install" / "releases" / current.read_text().strip() / "node_modules"
+            if release.is_dir():
+                return release.resolve()
+    except OSError:
+        pass
+    exe = shutil.which("pi")
+    if exe:
+        real = Path(exe).resolve()
+        for parent in real.parents:
+            if parent.name == "node_modules":
+                return parent
+    return None
 
 
 @dataclass(frozen=True)
@@ -75,6 +114,17 @@ class Settings:
     max_procs: int = 256
     # read-only binds for the harness runtime; default: the real interpreter's directory tree
     sandbox_runtime_paths: tuple[Path, ...] = field(default_factory=lambda: (_python_dir(),))
+    # pi as the harness (M3, ADR 0001): its runtime is bound read-only into the sandbox
+    pi_package_dir: Path | None = None  # the release's node_modules: the bundle needs jiti & co
+    pi_cli: Path | None = (
+        None  # default: <pi_package_dir>/@earendil-works/pi-coding-agent/dist/bundle/cli.js
+    )
+    node_bin: Path | None = None  # default: `node` from PATH
+    session_idle_ttl_h: float = 24.0  # a session idle longer than this starts over
+    session_max_context_tokens: int = 200_000  # compaction starts near this many tokens
+    max_inbox_files: int = 10  # attachments fetched for the agent per run
+    short_final_chars: int = 80  # a final this short after a sent message is not published
+    run_retention_days: int = 14  # runs/ and archived sessions live this long
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> Settings:
@@ -83,7 +133,11 @@ class Settings:
         if not token:
             raise RuntimeError("AGENTS_AUTH_TOKEN is missing (.env): no intake, no publishing")
         runtime = os.environ.get("SANDBOX_RUNTIME_PATHS", "").strip()
-        paths = tuple(Path(p) for p in runtime.split(":") if p) or (_python_dir(),)
+        pi_dir = _pi_dir(os.environ.get("PI_PACKAGE_DIR", ""))
+        node = shutil.which("node")
+        paths = tuple(Path(p) for p in runtime.split(":") if p) or default_runtime_paths(
+            pi_dir, Path(node).resolve() if node else None
+        )
         return cls(
             agents_auth_token=token,
             skynet_api_url=os.environ.get("SKYNET_API_URL", "http://skynet_bot:8082").rstrip("/"),
@@ -123,6 +177,13 @@ class Settings:
             max_file_mb=_int("MAX_FILE_MB", 500),
             max_procs=_int("MAX_PROCS", 256),
             sandbox_runtime_paths=paths,
+            pi_package_dir=pi_dir,
+            node_bin=Path(node) if node else None,
+            session_idle_ttl_h=_float("SESSION_IDLE_TTL_H", 24.0),
+            session_max_context_tokens=_int("SESSION_MAX_CONTEXT_TOKENS", 200_000),
+            max_inbox_files=_int("MAX_INBOX_FILES", 10),
+            short_final_chars=_int("SHORT_FINAL_CHARS", 80),
+            run_retention_days=_int("RUN_RETENTION_DAYS", 14),
         )
 
     @property
@@ -136,3 +197,27 @@ class Settings:
     def needs_sandbox(self) -> bool:
         """Harnesses that execute a program run it in the bubble, behind the proxies."""
         return self.harness in ("probe", "pi")
+
+    def pi_runtime(self) -> tuple[Path, Path]:
+        """(node binary, pi cli.js) for the pi harness; fails closed when pi is not installed."""
+        node = self.node_bin or shutil.which("node")
+        if not node:
+            raise RuntimeError("pi harness needs node: not found (NODE_BIN)")
+        package = self.pi_package_dir or discover_pi_package_dir()
+        if package is None:
+            raise RuntimeError("pi harness needs PI_PACKAGE_DIR (the release's node_modules)")
+        cli = self.pi_cli or (
+            package / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
+        )
+        if not cli.is_file():
+            raise RuntimeError(f"pi cli not found: {cli} (PI_CLI)")
+        if package not in self.sandbox_runtime_paths:
+            raise RuntimeError(
+                f"PI_PACKAGE_DIR {package} is not in SANDBOX_RUNTIME_PATHS: pi cannot load"
+            )
+        return Path(node).resolve(), cli.resolve()
+
+    @property
+    def tools_uds(self) -> Path | None:
+        """The tools bridge socket (ADR 0006), derived from PROXY_UDS."""
+        return Path(self.proxy_uds + ".tools") if self.proxy_uds else None

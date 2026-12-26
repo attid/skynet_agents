@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from skynet_agents.config import Settings
 from skynet_agents.sandbox import (
     SANDBOX_AGENT,
     SANDBOX_SESSION,
+    SANDBOX_SESSIONS,
+    SANDBOX_UDS_TOOLS,
     SANDBOX_WORK,
     TOKEN_ENV,
     SandboxError,
@@ -139,3 +142,92 @@ def test_settings_know_what_needs_the_bubble() -> None:
     assert dataclasses.replace(s, harness="pi").needs_sandbox()
     assert Settings(agents_auth_token="t").egress_uds is None
     assert Settings(agents_auth_token="t").sandbox_runtime_paths == (PY.parent.parent,)
+
+
+# -- M3: sessions mount, the tools bridge, the working directory --------------------------
+
+
+def test_sessions_and_bridge_binds(tmp_path: Path) -> None:
+    plain, _ = build_argv(spec(tmp_path), ["x"])
+    assert SANDBOX_SESSIONS not in plain  # no sessions mount unless a harness asks for it
+    argv, secret = build_argv(
+        spec(
+            tmp_path,
+            sessions_dir=tmp_path / "sessions" / "alpha",
+            uds_tools=tmp_path / "proxy.sock.tools",
+            cwd="/agent",
+        ),
+        ["node", "cli.js"],
+    )
+    binds = pairs(argv, "--bind")
+    assert [b[1] for b in binds] == [SANDBOX_AGENT, SANDBOX_SESSION, SANDBOX_SESSIONS]
+    assert binds[2][0].endswith("sessions/alpha")
+    assert (tmp_path / "sessions" / "alpha").is_dir()  # created before bwrap mounts it
+    ro = [(Path(a).name, b) for a, b in pairs(argv, "--ro-bind")]
+    assert ("proxy.sock.tools", SANDBOX_UDS_TOOLS) in ro
+    assert ("skynet_tools.js", "/runner/skynet_tools.js") in ro
+    assert argv[argv.index("--chdir") + 1] == "/agent"
+    inner = argv[-1]
+    assert "--uds-tools /session/skynet_tools.sock --port-tools 18779" in inner
+    assert not secret_in_argv(argv) and secret == ["--setenv", TOKEN_ENV, "v1.abc.def"]
+
+
+def test_run_dirs_are_created(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / "e9"
+    build_argv(spec(tmp_path, run_dir=run_dir), ["x"])
+    assert all((run_dir / d).is_dir() for d in ("work", "inbox", "outbox"))
+
+
+def test_pi_runtime_is_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import skynet_agents.config as config
+
+    monkeypatch.setattr(config.shutil, "which", lambda name: None)
+    monkeypatch.setattr(config, "discover_pi_package_dir", lambda: None)
+    with pytest.raises(RuntimeError, match="node"):
+        Settings(agents_auth_token="t").pi_runtime()
+    fake_pkg = tmp_path / "node_modules"
+    cli = fake_pkg / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("// pi")
+    with pytest.raises(RuntimeError, match="SANDBOX_RUNTIME_PATHS"):
+        Settings(
+            agents_auth_token="t", pi_package_dir=fake_pkg, node_bin=Path("/bin/node")
+        ).pi_runtime()
+    s = Settings(
+        agents_auth_token="t",
+        pi_package_dir=fake_pkg,
+        node_bin=Path(sys.executable),  # any file: only its path matters here
+        sandbox_runtime_paths=(
+            PY.parent.parent,
+            Path(sys.executable).resolve().parent.parent,
+            fake_pkg,
+        ),
+    )
+    node, got_cli = s.pi_runtime()
+    assert got_cli == cli.resolve() and node == Path(sys.executable).resolve()
+
+
+def test_default_runtime_paths_and_discovery() -> None:
+    from skynet_agents.config import _python_dir, default_runtime_paths, discover_pi_package_dir
+
+    assert default_runtime_paths(None, None) == (_python_dir(),)
+    assert default_runtime_paths(Path("/x/node_modules"), Path("/opt/node/v24/bin/node")) == (
+        _python_dir(),
+        Path("/opt/node/v24"),
+        Path("/x/node_modules"),
+    )
+    found = discover_pi_package_dir()
+    assert found is None or (found / "@earendil-works").is_dir()
+
+
+def test_settings_from_env_read_the_pi_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("PI_PACKAGE_DIR", "SESSION_IDLE_TTL_H", "SHORT_FINAL_CHARS", "RUN_RETENTION_DAYS"):
+        monkeypatch.setenv(k, "")
+    monkeypatch.setenv("AGENTS_AUTH_TOKEN", "t")
+    monkeypatch.setenv("SESSION_IDLE_TTL_H", "12")
+    monkeypatch.setenv("SHORT_FINAL_CHARS", "5")
+    monkeypatch.setenv("RUN_RETENTION_DAYS", "3")
+    s = Settings.from_env(env_file=Path("/nonexistent/.env"))
+    assert (s.session_idle_ttl_h, s.short_final_chars, s.run_retention_days) == (12, 5, 3)
+    assert s.tools_uds is None
+    assert dataclasses.replace(s, proxy_uds="/run/x.sock").tools_uds == Path("/run/x.sock.tools")

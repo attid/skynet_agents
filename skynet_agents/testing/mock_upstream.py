@@ -2,7 +2,10 @@
 LLM proxy talks to it exactly as to a real router. Endpoints: GET /v1/models, POST
 /v1/chat/completions (stream and non-stream, with an OpenAI-style `usage`), GET /mock/calls,
 POST /mock/behavior, POST /mock/reset. Model-name suffixes force failures: `*-500`, `*-429`,
-`*-hang` (sleeps; for TTFB-timeout tests). The process form: scripts/mock_upstream.py.
+`*-hang` (sleeps; for TTFB-timeout tests). A scripted model plays the agent:
+`POST /mock/behavior {"model": "m", "script": [{"tool": "send_message", "args": {...}},
+{"text": "..."}]}` — each model call consumes one step (a tool call, or a final text); when the
+script is exhausted the default answer is given. The process form: scripts/mock_upstream.py.
 """
 
 from __future__ import annotations
@@ -62,6 +65,34 @@ async def behavior(request: Request) -> dict[str, Any]:
     return {"ok": True, "behavior": STATE["behavior"]}
 
 
+def _scripted(model: str, request: dict[str, Any]) -> dict[str, Any] | None:
+    """The next scripted step, if any: {"tool": ..., "args": ...} or {"text": ...}."""
+    script = STATE["behavior"].get(model, {}).get("script")
+    if not script:
+        return None
+    step = script[0]
+    if "repeat" not in step or not step["repeat"]:
+        script.pop(0)
+    return step
+
+
+def _tool_call_message(step: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": f"call_{STATE['seq']}",
+                "type": "function",
+                "function": {
+                    "name": step["tool"],
+                    "arguments": json.dumps(step.get("args") or {}, ensure_ascii=False),
+                },
+            }
+        ],
+    }
+
+
 @app.post("/mock/reset")
 async def reset() -> dict[str, Any]:
     STATE["calls"].clear()
@@ -94,6 +125,16 @@ async def chat(request: Request):
             "model": model,
             "stream": bool(body.get("stream")),
             "n_messages": len(msgs),
+            "roles": [m.get("role") for m in msgs][-6:],
+            "system": next(
+                (
+                    m["content"][-300:]
+                    for m in msgs
+                    if m.get("role") == "system" and isinstance(m.get("content"), str)
+                ),
+                "",
+            ),
+            "tools": [t.get("function", {}).get("name") for t in body.get("tools") or []],
             "auth": request.headers.get("authorization", "")[:12],
             "stream_options": body.get("stream_options"),
         }
@@ -106,7 +147,10 @@ async def chat(request: Request):
     if model.endswith("-hang") or (failure and failure.get("hang")):
         await asyncio.sleep(120)
 
-    text = _final_text(model, body)
+    step = _scripted(model, body)
+    text = step.get("text", "") if step else _final_text(model, body)
+    tool_call = _tool_call_message(step) if step and step.get("tool") else None
+    finish = "tool_calls" if tool_call else "stop"
     usage = _usage(body, text)
     rid = f"chatcmpl-mock{STATE['seq']}"
     created = int(time.time())
@@ -119,8 +163,8 @@ async def chat(request: Request):
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop",
+                    "message": tool_call or {"role": "assistant", "content": text},
+                    "finish_reason": finish,
                 }
             ],
             "usage": usage,
@@ -134,10 +178,32 @@ async def chat(request: Request):
             chunk = {**base, "choices": [{"index": 0, "delta": delta}]}
             return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
 
-        yield ev({"role": "assistant"})
-        for i in range(0, len(text), 12):
-            yield ev({"content": text[i : i + 12]})
-        stop = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        if tool_call:
+            tc = tool_call["tool_calls"][0]
+            yield ev(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            **tc,
+                            "function": {"name": tc["function"]["name"], "arguments": ""},
+                        }
+                    ],
+                }
+            )
+            yield ev(
+                {
+                    "tool_calls": [
+                        {"index": 0, "function": {"arguments": tc["function"]["arguments"]}}
+                    ]
+                }
+            )
+        else:
+            yield ev({"role": "assistant"})
+            for i in range(0, len(text), 12):
+                yield ev({"content": text[i : i + 12]})
+        stop = {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
         yield f"data: {json.dumps(stop)}\n\n".encode()
         if include_usage:
             yield f"data: {json.dumps({**base, 'choices': [], 'usage': usage})}\n\n".encode()

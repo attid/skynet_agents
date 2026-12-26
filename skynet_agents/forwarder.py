@@ -3,6 +3,7 @@
 
   127.0.0.1:PORT        -> /session/llm_proxy.sock   (the LLM proxy: model calls)
   127.0.0.1:PORT_NET   -> /session/egress_net.sock   (the egress proxy: internet, internal denied)
+  127.0.0.1:PORT_TOOLS -> /session/skynet_tools.sock (the tools bridge: Skynet tools, optional)
 
 The egress bridge counts bytes and cuts the connection once the run's quota is exceeded.
 """
@@ -82,11 +83,12 @@ def handle(conn: socket.socket, uds: str, quota: Quota | None) -> None:
     bridge(conn, u, quota)
 
 
-def serve(port: int, uds: str, quota: Quota | None) -> None:
+def serve(port: int, uds: str, quota: Quota | None, ready: threading.Event) -> None:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
     srv.listen(128)
+    ready.set()  # the sandbox waits for this before it starts the program
     while True:
         conn, _ = srv.accept()
         threading.Thread(target=handle, args=(conn, uds, quota), daemon=True).start()
@@ -101,17 +103,31 @@ def main() -> int:
     ap.add_argument(
         "--quota-bytes", type=int, default=0, help="egress bytes per run; 0 = unlimited"
     )
+    ap.add_argument(
+        "--uds-tools", default=None, help="the tools bridge socket (skynet_agents/bridge.py)"
+    )
+    ap.add_argument("--port-tools", type=int, default=18779)
     ap.add_argument("--ready", default="/session/forwarder.ready")
     args = ap.parse_args()
     quota = Quota(args.quota_bytes) if args.quota_bytes else None
-    threading.Thread(target=serve, args=(args.port_net, args.uds_net, quota), daemon=True).start()
-    threading.Thread(target=serve, args=(args.port, args.uds, None), daemon=True).start()
+    listeners = [(args.port_net, args.uds_net, quota), (args.port, args.uds, None)]
+    if args.uds_tools:
+        listeners.append((args.port_tools, args.uds_tools, None))
+    events = []
+    for port, uds, q in listeners:
+        ev = threading.Event()
+        events.append(ev)
+        threading.Thread(target=serve, args=(port, uds, q, ev), daemon=True).start()
+    for ev in events:  # every port is bound before the ready file appears
+        ev.wait(5)
     if args.ready:
         with open(args.ready, "w") as f:
-            f.write(f"{args.port} {args.port_net}")
+            f.write(" ".join(str(p) for p, _, _ in listeners))
     sys.stderr.write(
         f"forwarder: 127.0.0.1:{args.port} -> {args.uds}; "
-        f"127.0.0.1:{args.port_net} -> {args.uds_net} (quota {args.quota_bytes or 'unlimited'} B)\n"
+        f"127.0.0.1:{args.port_net} -> {args.uds_net} "
+        f"(quota {args.quota_bytes or 'unlimited'} B); "
+        f"tools: {args.uds_tools or '-'}\n"
     )
     try:
         threading.Event().wait()

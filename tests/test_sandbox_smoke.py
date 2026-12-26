@@ -1,10 +1,13 @@
 """The real bubble on this host (`just smoke-sandbox`): the probe inside bwrap -> forwarder -> LLM
 proxy -> the mock router; egress denies loopback; the whole навес answers with the probe's report.
-Needs bwrap; without it the tests are skipped and `just smoke-sandbox` fails at its own check."""
+Needs bwrap; without it the tests are skipped and `just smoke-sandbox` fails at its own check.
+The `pi` tests (`just smoke-pi`) run the real pi inside the bubble: answer through the proxy, a
+message through the tools bridge, a session that continues, the whole навес — skipped without pi."""
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import shutil
 import socket
@@ -15,10 +18,14 @@ import httpx
 import pytest
 
 from skynet_agents.app import create_app
-from skynet_agents.config import Settings
+from skynet_agents.bridge import ToolBridge
+from skynet_agents.config import Settings, default_runtime_paths, discover_pi_package_dir
 from skynet_agents.egress import EgressProxy
+from skynet_agents.harness import HarnessInput, HarnessLimit, format_task
+from skynet_agents.pi import PiHarness
 from skynet_agents.probe import ProbeHarness
 from skynet_agents.proxy import TokenMinter, create_proxy_app, make_upstream_client
+from skynet_agents.skynet import ChatCache, SkynetClient
 from skynet_agents.store import Store
 
 from .conftest import TOKEN, FakeSkynet, make_task, run_async, running, settle
@@ -192,3 +199,267 @@ def _body() -> dict[str, Any]:
         "text": t.text,
         "context": t.context,
     }
+
+
+# -- the real pi in the real bubble (just smoke-pi) ---------------------------------------
+
+
+def _pi_parts() -> tuple[Path, Path] | None:
+    """(pi package dir, node binary) on this host, or None when pi is not installed."""
+    node = shutil.which("node")
+    package = discover_pi_package_dir() if node else None
+    return (package, Path(node)) if (package and node) else None
+
+
+@pytest.fixture(scope="module")
+def pi_runtime() -> tuple[Path, Path]:
+    if not shutil.which("bwrap"):
+        pytest.skip("bwrap (bubblewrap) is not installed")
+    parts = _pi_parts()
+    if parts is None:
+        pytest.skip("pi is not installed (PI_PACKAGE_DIR / ~/.pi/agent/install)")
+    return parts
+
+
+def pi_settings(base: Settings, runtime: tuple[Path, Path], **kw: Any) -> Settings:
+    package, node = runtime
+    fields = {
+        "harness": "pi",
+        "pi_package_dir": package,
+        "node_bin": node,
+        "sandbox_runtime_paths": default_runtime_paths(package, node),
+        "session_idle_ttl_h": 24,
+    }
+    fields.update(kw)
+    return dataclasses.replace(base, **fields)
+
+
+def _pi_input(
+    s: Settings, agents_dir: Path, exec_id: str, text: str = "проверь расчёт"
+) -> HarnessInput:
+    from skynet_agents.agents import AgentConfig
+    from skynet_agents.dispatcher import RunTask
+
+    agent = AgentConfig("alpha", "Альфа", "UTC", "x", agents_dir / "alpha", {})
+    run_dir = s.data_dir / "runs" / exec_id
+    for d in ("work", "inbox", "outbox"):
+        (run_dir / d).mkdir(parents=True, exist_ok=True)
+    t = RunTask(
+        request_id=f"r-{exec_id}",
+        agent="alpha",
+        chat_id=-1001800264199,
+        thread_id=None,
+        reply_to_message_id=456,
+        author={"user_id": 123},
+        text=text,
+        context={},
+        attachments=[],
+    )  # noqa: E231
+    inp = HarnessInput(
+        agent=agent,
+        request_id=t.request_id,
+        chat_id=t.chat_id,
+        thread_id=None,
+        reply_to_message_id=456,
+        author=t.author,
+        text=t.text,
+        context={},
+        attachments=[],
+        media_group_id=None,
+        chat_title="USDM",
+        source="webhook",
+        workdir=run_dir / "work",
+        run_dir=run_dir,
+        exec_id=exec_id,
+        user="123",
+        inbox=run_dir / "inbox",
+        outbox=run_dir / "outbox",
+    )  # noqa: E231
+    (run_dir / "task.md").write_text(format_task(inp), encoding="utf-8")
+    return inp
+
+
+class PiRig:
+    """Proxy + egress + bridge on sockets, a PiHarness on top."""
+
+    def __init__(self, s: Settings, upstream: Any, fake: FakeSkynet, store: Store) -> None:
+        self.s, self.store = s, store
+        self.minter = TokenMinter()
+        self.upstream_http = make_upstream_client(s, httpx.ASGITransport(app=upstream))
+        self.uds = Path(s.proxy_uds)
+        self.proxy = create_proxy_app(s, store, self.minter, self.upstream_http)
+        self.egress = EgressProxy(s.egress_uds)  # type: ignore[arg-type]
+        self.skynet_http = httpx.AsyncClient(transport=fake.transport())
+        client = SkynetClient("http://skynet.test", TOKEN, self.skynet_http, retries=1)
+        self.bridge = ToolBridge(self.minter, client, store, ChatCache(client), s)
+        self.tasks: list[Any] = []
+
+    async def start(self) -> None:
+        t, server = await _serve(self.proxy, self.uds)
+        self.tasks += [t]
+        self.proxy_server = server
+        await self.egress.serve()
+        t, server = await _serve(self.bridge.app(), Path(self.s.tools_uds))  # type: ignore[arg-type]
+        self.tasks += [t]
+        self.bridge_server = server
+
+    def harness(self, runtime: tuple[Path, Path]) -> PiHarness:
+        package, node = runtime
+        cli = package / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
+        return PiHarness(
+            self.s,
+            self.minter,
+            self.bridge,
+            uds_llm=self.uds,
+            uds_net=self.egress.uds,
+            uds_tools=Path(self.s.tools_uds),
+            node=node,
+            cli=cli,  # type: ignore[arg-type]
+        )
+
+    async def behave(self, upstream: Any, body: dict[str, Any]) -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream), base_url="http://mock"
+        ) as c:
+            r = await c.post("/mock/behavior", json=body)
+            assert r.status_code == 200
+
+    async def calls(self, upstream: Any) -> list[dict[str, Any]]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream), base_url="http://mock"
+        ) as c:
+            return (await c.get("/mock/calls")).json()["calls"]
+
+    async def stop(self) -> None:
+        await self.egress.stop()
+        for server in (self.proxy_server, self.bridge_server):
+            server.should_exit = True
+        for t in self.tasks:
+            await t
+        await self.upstream_http.aclose()
+        await self.skynet_http.aclose()
+
+
+@pytest.mark.pi
+@run_async
+async def test_pi_answers_inside_the_bubble(
+    sandbox_settings: Settings, upstream: Any, fake: FakeSkynet, pi_runtime: tuple[Path, Path]
+) -> None:
+    s = pi_settings(sandbox_settings, pi_runtime)
+    (s.agents_dir / "alpha" / "AGENTS.md").write_text(
+        "# Альфа\nТы — агент Альфа. Рабочий пояс Europe/Podgorica.\n", encoding="utf-8"
+    )
+    store = Store(s.data_dir / "db.sqlite")
+    rig = PiRig(s, upstream, fake, store)
+    await rig.start()
+    try:
+        h = rig.harness(pi_runtime)
+        out = await h.run(_pi_input(s, s.agents_dir, "e1"))
+        assert "Мок-ответ модели mock-a" in out.text, out
+        assert out.session_id == "c-1001800264199" and out.meta["session"] == "new"
+        run_dir = s.data_dir / "runs" / "e1"
+        assert (run_dir / "events.jsonl").stat().st_size > 0
+        assert "v1." not in (run_dir / "bwrap.argv").read_text()
+        assert "промежуто" not in (run_dir / "bwrap.argv").read_text()  # the task never on argv
+        assert list((s.data_dir / "sessions" / "alpha").glob("*_c-1001800264199.jsonl"))
+        assert store.usage_totals()[0]["status"] == "ok"
+        calls = await rig.calls(upstream)
+        assert (
+            calls and calls[-1]["auth"] == "Bearer UPSTREAM-KEY"[:12]
+        )  # the proxy swapped the key
+        assert "Ты — агент Альфа" in calls[-1]["system"]  # the agent's AGENTS.md is pi's context
+        assert "send_message" in calls[-1]["tools"] and "bash" in calls[-1]["tools"]
+        out2 = await h.run(_pi_input(s, s.agents_dir, "e2", text="а теперь второй вопрос"))
+        assert out2.meta["session"] == "continued"
+        calls = await rig.calls(upstream)
+        assert calls[-1]["n_messages"] > calls[-2]["n_messages"]  # the history came along
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.pi
+@run_async
+async def test_pi_sends_a_message_through_the_bridge(
+    sandbox_settings: Settings, upstream: Any, fake: FakeSkynet, pi_runtime: tuple[Path, Path]
+) -> None:
+    s = pi_settings(sandbox_settings, pi_runtime)
+    fake.chats["alpha"] = [{"chat_id": -1001800264199, "title": "USDM"}]
+    store = Store(s.data_dir / "db.sqlite")
+    rig = PiRig(s, upstream, fake, store)
+    await rig.start()
+    try:
+        await rig.behave(
+            upstream,
+            {
+                "model": "mock-a",
+                "script": [
+                    {"tool": "send_message", "args": {"text": "Смотрю **сейчас**"}},
+                    {"tool": "get_history", "args": {"limit": 3}},
+                    {"text": "Финальный **ответ**"},
+                ],
+            },  # noqa: E231
+        )
+        out = await rig.harness(pi_runtime).run(_pi_input(s, s.agents_dir, "e1"))
+        assert out.text == "Финальный **ответ**"
+        assert out.sent_messages == 1 and out.meta["tools"] == {"send_message": 1, "get_history": 1}
+        sent = fake.published
+        assert len(sent) == 1 and sent[0]["agent"] == "alpha"
+        assert "Смотрю <b>сейчас</b>" in sent[0]["text"] and sent[0]["reply_to_message_id"] == 456
+        assert sent[0]["request_id"] == "r-e1"
+        assert any(r.url.path == "/agent/v1/history" for r in fake.requests)
+        assert rig.bridge.counters.calls == {"send_message": 1, "get_history": 1}
+        assert rig.bridge.sent_for("e1") == (0, 0)  # the run is forgotten once the bubble is gone
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.pi
+@run_async
+async def test_pi_reports_an_exhausted_limit(
+    sandbox_settings: Settings, upstream: Any, fake: FakeSkynet, pi_runtime: tuple[Path, Path]
+) -> None:
+    s = pi_settings(sandbox_settings, pi_runtime, limit_usd_per_hour=0)
+    store = Store(s.data_dir / "db.sqlite")
+    rig = PiRig(s, upstream, fake, store)
+    await rig.start()
+    try:
+        with pytest.raises(HarnessLimit):
+            await rig.harness(pi_runtime).run(_pi_input(s, s.agents_dir, "e1"))
+        assert fake.published == []
+    finally:
+        await rig.stop()
+
+
+@pytest.mark.pi
+@run_async
+async def test_whole_naves_with_pi(
+    sandbox_settings: Settings, upstream: Any, fake: FakeSkynet, pi_runtime: tuple[Path, Path]
+) -> None:
+    s = pi_settings(sandbox_settings, pi_runtime)
+    fake.chats["alpha"] = [{"chat_id": -1001800264199, "title": "USDM"}]
+    app = create_app(
+        s,
+        http_client=httpx.AsyncClient(transport=fake.transport()),
+        upstream_transport=httpx.ASGITransport(app=upstream),
+    )
+    async with running(app) as c:
+        body = _body()
+        assert (
+            await c.post("/v1/messages", json=body, headers={"Authorization": f"Bearer {TOKEN}"})
+        ).status_code == 202
+        for _ in range(600):
+            if app.state.store.runs_by_status().get("posted"):
+                break
+            await asyncio.sleep(0.1)
+        await settle(app)
+        stats = (await c.get("/stats")).json()
+        assert stats["runs"] == {"posted": 1}, stats
+        assert stats["harness"] == "pi" and stats["tools"] == {
+            "calls": {},
+            "denied": 0,
+            "failed": 0,
+        }
+        assert "Мок-ответ модели mock-a" in fake.published[0]["text"]
+        assert fake.published[0]["reply_to_message_id"] == 456
+        run = app.state.store.get_run(body["request_id"])
+        assert run["session"] == "c-1001800264199"

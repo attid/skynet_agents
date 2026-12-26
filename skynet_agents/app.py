@@ -1,6 +1,7 @@
-"""FastAPI app: POST /v1/messages (Skynet -> навес), /health, /stats; the dispatcher, the LLM proxy
-and the egress proxy live in the lifespan. Intake per the contract: Bearer first (401), body (400),
-known agent (403), one task once per request_id, 202 within seconds, work runs asynchronously."""
+"""FastAPI app: POST /v1/messages (Skynet -> навес), /health, /stats; the dispatcher, the LLM proxy,
+the egress proxy and the tools bridge live in the lifespan. Intake per the contract: Bearer first
+(401), body (400), known agent (403), one task once per request_id, 202 within seconds, work runs
+asynchronously. Run artifacts and archived sessions are pruned daily (docs/spec.md §4.9)."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import asyncio
 import hmac
 import logging
 import os
+import shutil
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -22,10 +24,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .agents import AgentConfigError, AgentRegistry
+from .bridge import ToolBridge
 from .config import Settings
 from .dispatcher import Dispatcher, RunTask
 from .egress import EgressProxy
 from .harness import EchoHarness, Harness
+from .pi import PiHarness
 from .probe import ProbeHarness
 from .proxy import TokenMinter, create_proxy_app, make_upstream_client
 from .runner import run_task
@@ -93,8 +97,13 @@ def build_harness(
     *,
     uds_llm: Path | None,
     uds_net: Path | None,
+    uds_tools: Path | None = None,
+    bridge: ToolBridge | None = None,
     probe_api: str | None = None,
 ) -> Harness:
+    """The harness behind the `Harness` interface (ADR 0001). echo needs nothing; probe and pi
+    need the proxy socket and bwrap; pi also needs the tools bridge and a pi installation —
+    missing pieces stop the навес at startup, never a run without them."""
     if settings.harness == "echo":
         return EchoHarness()
     if settings.harness == "probe":
@@ -107,7 +116,58 @@ def build_harness(
             uds_net=uds_net,
             api=probe_api or settings.listen_api,
         )
-    raise ValueError(f"unknown harness {settings.harness!r} (echo | probe; pi arrives in M3)")
+    if settings.harness == "pi":
+        if not uds_llm or not uds_tools or bridge is None:
+            raise RuntimeError("the pi harness needs PROXY_UDS and the tools bridge")
+        node, cli = settings.pi_runtime()
+        log.info("pi harness: node %s, cli %s", node, cli)
+        return PiHarness(
+            settings,
+            minter,
+            bridge,
+            uds_llm=uds_llm,
+            uds_net=uds_net,
+            uds_tools=uds_tools,
+            node=node,
+            cli=cli,
+        )
+    raise ValueError(f"unknown harness {settings.harness!r} (echo | probe | pi)")
+
+
+def prune_artifacts(data_dir: Path, days: int, *, now: float | None = None) -> dict[str, int]:
+    """Retention (docs/spec.md §4.9): run directories and archived sessions older than `days` are
+    deleted. Live sessions and the database stay."""
+    now = time.time() if now is None else now
+    cutoff = now - days * 86400
+    removed = {"runs": 0, "sessions": 0}
+
+    def _old(path: Path) -> bool:
+        try:  # by the newest file inside: the directory itself is touched by its neighbours
+            files = [f.stat().st_mtime for f in path.rglob("*") if f.is_file()]
+            newest = max(files) if files else path.stat().st_mtime
+        except OSError:
+            return False
+        return newest < cutoff
+
+    runs = data_dir / "runs"
+    if runs.is_dir():
+        for d in runs.iterdir():
+            if d.is_dir() and _old(d):
+                shutil.rmtree(d, ignore_errors=True)
+                removed["runs"] += 1
+    for archive in (data_dir / "sessions").glob("*/archive"):
+        if not archive.is_dir():
+            continue
+        for f in archive.iterdir():
+            if f.is_file():
+                try:
+                    old = f.stat().st_mtime < cutoff
+                except OSError:
+                    old = False
+                if old:
+                    f.unlink(missing_ok=True)
+                    removed["sessions"] += 1
+    return removed
 
 
 async def _serve_proxy(app: Any, uds: Path) -> tuple[asyncio.Task[None], uvicorn.Server]:
@@ -165,6 +225,7 @@ def create_app(
         )
         chats = ChatCache(client)
         proxy_task = proxy_server = upstream = egress = None
+        bridge_task = bridge_server = bridge = None
         if uds is not None:  # the proxy first: the sandbox needs its socket
             if not (settings.llm_base_url and settings.llm_api_key and settings.llm_models):
                 raise RuntimeError(
@@ -185,9 +246,30 @@ def create_app(
         ):  # internet for the sandbox, internal denied
             egress = EgressProxy(uds_net)
             await egress.serve()
+        if settings.harness == "pi":  # the tools bridge (ADR 0006) on its own socket
+            if uds is None:
+                raise RuntimeError("the pi harness needs PROXY_UDS")
+            bridge = ToolBridge(minter, client, store, chats, settings)
+            bridge_task, bridge_server = await _serve_proxy(bridge.app(), settings.tools_uds)
+            log.info("tools bridge on %s", settings.tools_uds)
         run_harness = harness or build_harness(
-            settings, minter, uds_llm=uds, uds_net=egress.uds if egress else None
+            settings,
+            minter,
+            uds_llm=uds,
+            uds_net=egress.uds if egress else None,
+            uds_tools=settings.tools_uds if bridge else None,
+            bridge=bridge,
         )
+        pruned = prune_artifacts(settings.data_dir, settings.run_retention_days)
+        if pruned["runs"] or pruned["sessions"]:
+            log.info("retention: removed %s", pruned)
+
+        async def daily() -> None:  # retention once a day
+            while True:
+                await asyncio.sleep(86400)
+                prune_artifacts(settings.data_dir, settings.run_retention_days)
+
+        daily_task = asyncio.create_task(daily(), name="retention")
 
         async def run_once(task: RunTask) -> str:
             return await run_task(
@@ -205,12 +287,17 @@ def create_app(
         app.state.client = client
         app.state.egress = egress
         app.state.harness = run_harness
+        app.state.bridge = bridge
         try:
             yield
         finally:
             left = await dispatcher.drain()
             for t in left:  # accepted but never started: say so, do not leave them "running"
                 store.finish_run(t.exec_id, status="dropped", error="shutdown before start")
+            daily_task.cancel()
+            if bridge_server is not None:
+                bridge_server.should_exit = True
+                await bridge_task
             if egress is not None:
                 await egress.stop()
             if proxy_server is not None:
@@ -283,6 +370,7 @@ def create_app(
     async def stats(request: Request) -> dict[str, Any]:
         dispatcher: Dispatcher = request.app.state.dispatcher
         egress: EgressProxy | None = getattr(request.app.state, "egress", None)
+        bridge: ToolBridge | None = getattr(request.app.state, "bridge", None)
         return {
             "agents": sorted(a.agent_id for a in registry.all()),
             "runs": store.runs_by_status(),
@@ -293,6 +381,7 @@ def create_app(
             "active": dispatcher.active,
             "harness": getattr(request.app.state, "harness", None).name,
             "egress": egress.counters.as_dict() if egress else None,
+            "tools": bridge.counters.as_dict() if bridge else None,
         }
 
     return app

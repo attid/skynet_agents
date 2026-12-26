@@ -1,8 +1,9 @@
 """The bubble (AI_FIRST.md §1): what a harness run may see. One run = one bwrap process. The sandbox
-has no network except the Unix-socket bridges to the LLM proxy and the egress proxy, no secrets
-except a short-lived execution token (passed through a memfd, never on a command line), and sees
-exactly two writable mounts: the agent's own folder (/agent) and the run's directory (/session).
-Everything else is read-only system files. No bwrap -> no run (ADR 0005)."""
+has no network except the Unix-socket bridges to the LLM proxy, the egress proxy and the tools
+bridge, no secrets except a short-lived execution token (passed through a memfd, never on a command
+line), and sees exactly two writable mounts — the agent's own folder (/agent) and the run's
+directory (/session) — plus /sessions for a session-aware harness (ADR 0007). Everything else is
+read-only system files. No bwrap -> no run (ADR 0005)."""
 
 from __future__ import annotations
 
@@ -20,13 +21,22 @@ log = logging.getLogger("skynet_agents.sandbox")
 
 SANDBOX_AGENT = "/agent"  # rw: agents/<agent_id>/
 SANDBOX_SESSION = "/session"  # rw: runs/<exec>/
-SANDBOX_WORK = "/session/work"  # cwd inside
+SANDBOX_WORK = "/session/work"  # scratch inside; the default cwd
+SANDBOX_INBOX = "/session/inbox"  # <- runs/<exec>/inbox: attachments fetched for the agent
+SANDBOX_OUTBOX = "/session/outbox"  # <- runs/<exec>/outbox: published after the run
+SANDBOX_SESSIONS = "/sessions"  # rw: DATA_DIR/sessions/<agent_id>/ (pi sessions, ADR 0007)
 SANDBOX_UDS = "/session/llm_proxy.sock"
 SANDBOX_UDS_NET = "/session/egress_net.sock"
+SANDBOX_UDS_TOOLS = "/session/skynet_tools.sock"  # the tools bridge (ADR 0006)
 FORWARDER_PORT = 18777
 FORWARDER_PORT_NET = 18778
+FORWARDER_PORT_TOOLS = 18779
+TOOLS_URL = f"http://127.0.0.1:{FORWARDER_PORT_TOOLS}"  # how the extension reaches the bridge
+TOOLS_URL_ENV = "SKYNET_AGENTS_TOOLS_URL"
 TOKEN_ENV = "SKYNET_AGENTS_PROXY_KEY"  # the scoped proxy token, set through the memfd --args
 FORWARDER = Path(__file__).with_name("forwarder.py")
+TOOLS_JS = Path(__file__).with_name("skynet_tools.js")  # the pi extension with the Skynet tools
+SANDBOX_TOOLS_JS = "/runner/skynet_tools.js"
 
 
 class SandboxError(Exception):
@@ -48,6 +58,9 @@ class SandboxSpec:
     max_procs: int = 256
     env: tuple[tuple[str, str], ...] = ()  # extra non-secret env for the program (HOME, ...)
     extra_binds: tuple[tuple[Path, str], ...] = ()  # (host path, sandbox path), read-only
+    sessions_dir: Path | None = None  # -> /sessions (rw): only for a session-aware harness
+    uds_tools: Path | None = None  # the tools bridge socket -> /session/skynet_tools.sock
+    cwd: str = SANDBOX_WORK  # where the program starts (pi: /agent)
 
     @property
     def python(self) -> Path:
@@ -88,9 +101,16 @@ BASE_ENV: tuple[tuple[str, str], ...] = (
 
 def build_argv(spec: SandboxSpec, command: list[str]) -> tuple[list[str], list[str]]:
     """Returns (argv_without_secret, secret_args) — the latter go through a memfd `--args` fd.
-    `command` is exec'd inside the bubble, in /session/work, after the forwarder is up."""
-    for p in (spec.agent_dir, spec.run_dir / "work"):
+    `command` is exec'd inside the bubble, in the spec's cwd, after the forwarder is up."""
+    for p in (
+        spec.agent_dir,
+        spec.run_dir / "work",
+        spec.run_dir / "inbox",
+        spec.run_dir / "outbox",
+    ):
         p.mkdir(parents=True, exist_ok=True)
+    if spec.sessions_dir is not None:
+        spec.sessions_dir.mkdir(parents=True, exist_ok=True)
     py = str(spec.python)
     fwd = f"{py} /runner/forwarder.py --uds {SANDBOX_UDS} --port {FORWARDER_PORT}"
     if spec.uds_net is not None:
@@ -98,6 +118,8 @@ def build_argv(spec: SandboxSpec, command: list[str]) -> tuple[list[str], list[s
             f" --uds-net {SANDBOX_UDS_NET} --port-net {FORWARDER_PORT_NET}"
             f" --quota-bytes {spec.quota_bytes}"
         )
+    if spec.uds_tools is not None:
+        fwd += f" --uds-tools {SANDBOX_UDS_TOOLS} --port-tools {FORWARDER_PORT_TOOLS}"
     fwd += f" --ready {SANDBOX_SESSION}/forwarder.ready &\n"
     wait = (
         f"for i in $(seq 1 40); do [ -e {SANDBOX_SESSION}/forwarder.ready ] && break; "
@@ -173,6 +195,11 @@ def build_argv(spec: SandboxSpec, command: list[str]) -> tuple[list[str], list[s
         argv += ["--ro-bind", str(spec.uds_llm), SANDBOX_UDS]
     if spec.uds_net is not None:
         argv += ["--ro-bind", str(spec.uds_net), SANDBOX_UDS_NET]
+    if spec.sessions_dir is not None:
+        argv += ["--bind", str(spec.sessions_dir.resolve()), SANDBOX_SESSIONS]
+    if spec.uds_tools is not None:
+        argv += ["--ro-bind", str(spec.uds_tools), SANDBOX_UDS_TOOLS]
+        argv += ["--ro-bind", str(TOOLS_JS), SANDBOX_TOOLS_JS]
     for host_path, sandbox_path in spec.extra_binds:
         argv += ["--ro-bind", str(host_path), sandbox_path]
     env: dict[str, str] = dict(BASE_ENV)
@@ -189,7 +216,7 @@ def build_argv(spec: SandboxSpec, command: list[str]) -> tuple[list[str], list[s
     env.update(dict(spec.env))  # the harness's own non-secret settings win
     for k, v in env.items():
         argv += ["--setenv", k, v]
-    argv += ["--chdir", SANDBOX_WORK, "--args", "__FD__", "--", "/bin/sh", "-c", inner]
+    argv += ["--chdir", spec.cwd, "--args", "__FD__", "--", "/bin/sh", "-c", inner]
     return argv, ["--setenv", TOKEN_ENV, spec.token]
 
 

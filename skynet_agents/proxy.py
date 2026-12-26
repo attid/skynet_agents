@@ -3,7 +3,8 @@
 Listens on a Unix socket that the sandbox's forwarder bridges to. Per request:
 scoped token -> limits -> upstream with fallback along LLM_MODELS -> SSE passthrough -> usage row.
 
-Scoped token: `v1.<b64url(json)>.<b64url(hmac-sha256)>` with claims {agent, user, exec, exp}.
+Scoped token: `v1.<b64url(json)>.<b64url(hmac-sha256)>` with claims {agent, user, exec, exp} plus,
+for the tools bridge, {chat_id, thread_id, request_id, reply_to}.
 """
 
 from __future__ import annotations
@@ -47,8 +48,18 @@ class TokenMinter:
     def __init__(self, secret: bytes | None = None) -> None:
         self._secret = secret or hashlib.sha256(os.urandom(32)).digest()
 
-    def mint(self, *, agent: str, user: str, exec_id: str, ttl: float = 3600.0) -> str:
+    def mint(
+        self,
+        *,
+        agent: str,
+        user: str,
+        exec_id: str,
+        ttl: float = 3600.0,
+        extra: dict[str, Any] | None = None,
+    ) -> str:
+        """`extra` claims ride along for the tools bridge (ADR 0006): the run's chat and request."""
         claims = {"agent": agent, "user": user, "exec": exec_id, "exp": time.time() + ttl}
+        claims.update(extra or {})
         body = _b64(json.dumps(claims, separators=(",", ":")).encode())
         return f"v1.{body}.{_b64(hmac.new(self._secret, body.encode(), hashlib.sha256).digest())}"
 

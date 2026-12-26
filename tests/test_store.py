@@ -70,3 +70,18 @@ def test_schema_migrates_once(tmp_path: Path) -> None:
     store = Store(path)  # second open: version 1 already, nothing to do
     assert store.get_run("x") is None
     store.close()
+
+
+def test_session_column(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    store = Store(path)
+    store.claim_request(
+        request_id="r1", exec_id="e1", agent="alpha", chat_id=-1, thread_id=None, source="webhook"
+    )
+    assert store.get_run("r1")["session"] is None
+    store.set_run_session("e1", "c-1")
+    assert store.get_run("r1")["session"] == "c-1"
+    import sqlite3
+
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 3
+    store.close()

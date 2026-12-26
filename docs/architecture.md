@@ -1,93 +1,133 @@
 # skynet_agents — архитектура (живая карта)
 
-Что реально построено на 2026-12-26: **M1** (приём задач, диспетчер, раннер, echo-харнесс, клиент API Skynet,
-SQLite) и **M2** (пес, LLM-прокси, egress-прокси, щуп). pi, инструменты Skynet, файлы, история,
-git-синхронизация и расписание не реализованы — `spec.md` §5, открытые вопросы — `backlog.md`, решения —
-`adr/`. Изменение контракта, владения данными или потока обязано обновлять этот файл в том же изменении
-(`AGENTS.md` §1).
+Что реально построено на 2026-12-27: **M1** (приём задач, диспетчер, раннер, клиент API Skynet, SQLite),
+**M2** (пес, LLM-прокси, egress-прокси, щуп) и **M3** (pi в песе за интерфейсом `Harness`, мост
+инструментов Skynet, сессии, файлы, история). Память и git-синхронизация, расписание, Docker, CI — не
+реализованы: `spec.md` §5, открытые вопросы — `backlog.md`, решения — `adr/`. Изменение контракта,
+владения данными или потока обязано обновлять этот файл в том же изменении (`AGENTS.md` §1).
 
 ## 1. Компоненты
 
 ```
 Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► dispatcher ──► runner ──► harness
-        ◄──POST /agent/v1/messages──                               (очередь на агента)   │ echo | probe | pi (M3)
-        ◄──GET /agent/v1/chats────── skynet.py (клиент, ChatCache) ◄──────────────────────────┘
-                                        store.py (SQLite: runs, messages_out, usage)
-Facing the harness run (probe | pi):
-  bwrap ── unshare-net ── forwarder (127.0.0.1:18777 → LLM proxy UDS; :18778 → egress UDS)
-                                        proxy.py (ключ LLM, fallback, usage, лимиты) ──► роутер
-                                        egress.py (интернет, внутреннее запрещено)   ──► интернет
+        ◄──POST /agent/v1/messages──                               (очередь на агента)   │ echo | probe | pi
+        ◄──GET /agent/v1/chats────── skynet.py (клиент, ChatCache) ◄──────┐──────────────────────┘
+        ◄──GET /agent/v1/history────                       publish.py (текст и файлы, повторы)
+        ◄──GET /agent/v1/files/{id}──                        │                      ▲
+                                        store.py (SQLite: runs, messages_out, usage)   │ bridge.py (мост, UDS)
+                                                                          │                      │
+  внутри песа (pi):  bwrap ── unshare-net ── forwarder ─┬─ 127.0.0.1:18777 → LLM proxy UDS ─► роутер (ключ только тут)
+        /agent (rw)  /session (rw)  /sessions (rw)         ├─ 127.0.0.1:18778 → egress UDS ───► интернет (is_global)
+        /runner/skynet_tools.js  (pi + расширение)         └─ 127.0.0.1:18779 → tools bridge UDS ─► Skynet API
 ```
 
 | Компонент | Файл | Что делает |
 | --- | --- | --- |
-| **app** | `skynet_agents/app.py` | `POST /v1/messages`: Bearer (`401`) → тело по контракту (`400`) → известный агент (`403`) → `claim` по `request_id` (повтор — тот же `202` без второго прогона) → `202` и прогон в диспетчер. `/health`, `/stats` (прогоны, публикации, usage, ошибки, очередь, egress). Lifespan: http-клиент Skynet, LLM-прокси на UDS (при `PROXY_UDS`), egress на UDS (при харнессе в песе), диспетчер; при остановке — `drain` |
+| **app** | `skynet_agents/app.py` | `POST /v1/messages`: Bearer (`401`) → тело по контракту (`400`) → известный агент (`403`) → `claim` по `request_id` (повтор — тот же `202` без второго прогона) → `202` и прогон в диспетчер. `/health`, `/stats` (прогоны, публикации, usage, ошибки, очередь, egress, счётчики моста). Lifespan: клиент Skynet, LLM-прокси на UDS, egress на UDS (при харнессе в песе), мост на UDS (при `pi`), диспетчер, ретеншн (`RUN_RETENTION_DAYS`, при старте и раз в сутки); при остановке — `drain`. Харнесс `pi` без установленного pi (`PI_PACKAGE_DIR`, node) не стартует |
 | **dispatcher** | `skynet_agents/dispatcher.py` | очередь и рабочий на агента: не более одного прогона на агента; пул `MAX_CONCURRENT_RUNS` |
-| **runner** | `skynet_agents/runner.py` | один прогон: заголовок чата → `task.md` → харнесс (`RUN_TIMEOUT`) → части → публикации последовательно → статус. Гарантия ответа: ошибка/пусто/таймаут харнесса и любой сбой в подготовке → `error_reply` агента; публикация не удалась — `publish_failed`; прогон всегда закрыт. Передаёт харнессу `exec_id` и `user` (автор) для учёта |
-| **harness** | `skynet_agents/harness.py` | интерфейс `Harness.run(HarnessInput) -> HarnessOutput`; `EchoHarness` (без LLM); `format_task`; `md_to_telegram_html`, `plainify`, `render_parts` (части ≤ `MAX_TEXT_CHARS`) |
-| **sandbox** | `skynet_agents/sandbox.py` | ровно два rw-монтирования: `/agent` ← `agents/<agent_id>/`, `/session` ← `runs/<exec>/` (cwd `/session/work`); остальное read-only (`/usr`, часть `/etc`, runtime-пути харнесса); `--unshare-net/pid/ipc/uts`, `--cap-drop ALL`, `--clearenv`; UDS прокси — `ro-bind`; scoped-токен — через memfd `--args`; `ulimit -t/-f/-u/-n`; нет `bwrap` — `SandboxError` (ADR 0005) |
-| **forwarder** | `skynet_agents/forwarder.py` | мосты внутри песа (stdlib): `127.0.0.1:18777` → `/session/llm_proxy.sock`, `127.0.0.1:18778` → `/session/egress_net.sock`; квота egress на прогон |
-| **proxy** | `skynet_agents/proxy.py` | LLM-прокси на UDS — единственный держатель `LLM_API_KEY` (ADR 0002): scoped-токен `{agent, user, exec, exp}`, fallback по `LLM_MODELS` до первого байта, SSE-транзит, `usage` на вызов, окна USD по автору и бюджет прогона (ADR 0004) |
+| **runner** | `skynet_agents/runner.py` | один прогон: названия чатов → вложения в `inbox/` → `task.md` → харнесс (`RUN_TIMEOUT`) → правило финального текста → части → `outbox/` → статусы. Гарантия ответа (`spec.md` §4.4): ошибка/пусто (когда ничего не отправлено)/таймаут → `error_reply`; лимит → `error_reply`, статус `limit`; после отправленного через инструмент сообщения короткий финал не шлётся; публикация не удалась — `publish_failed`; прогон всегда закрыт |
+| **harness** | `skynet_agents/harness.py` | интерфейс `Harness.run(HarnessInput) -> HarnessOutput` (+ `sent_messages`, `sent_files`, `session_id`); `EchoHarness`; `format_task` (заголовок задачи, каталоги, файлы, правила ответа); `md_to_telegram_html`, `plainify`, `render_parts` (≤ `MAX_TEXT_CHARS`); `HarnessLimit` |
+| **pi** | `skynet_agents/pi.py` | `PiHarness` (ADR 0001): pi в песе, cwd `/agent` (папка агента = проект pi: её `AGENTS.md` — контекст), задача на stdin; каталог агента pi (`models.json` → прокси `$SKYNET_AGENTS_PROXY_KEY`, `settings.json` → 1 повтор, встроенное сжатие при ~200К) генерируется в `runs/<exec>/pi-agent/`; сессия `c<chat_id>` (`DATA_DIR/sessions/<agent>/`, сброс по простою `SESSION_IDLE_TTL_H`, ADR 0007); разбор событий `--mode json` → `events.jsonl`; «нет текста и ничего не отправлено» = сбой; 429 от прокси = `HarnessLimit` |
+| **bridge** | `skynet_agents/bridge.py` | мост инструментов (ADR 0006) на UDS `<PROXY_UDS>.tools`: `POST /tools/{send_message,send_file,get_history,get_file,list_chats}`; auth — scoped-токен прогона с claims `chat_id`, `thread_id`, `request_id`, `reply_to`; `agent` и чат по умолчанию — из токена; явный чат — по `GET /agent/v1/chats`; файлы только из `/session` и `/agent`; знает каталоги прогона (регистрирует харнесс); считает отправленное для правила финала |
+| **skynet_tools.js** | `skynet_agents/skynet_tools.js` | расширение pi (без зависимостей, JSON Schema): пять инструментов → мост по `SKYNET_AGENTS_TOOLS_URL` с `SKYNET_AGENTS_PROXY_KEY`; без токена не регистрирует ничего (локальный запуск без навеса) |
+| **publish** | `skynet_agents/publish.py` | единый путь публикации для раннера и моста: части текста (HTML → plain на 400, `message_id` на часть), файлы multipart (подпись ≤1023), записи в `messages_out` |
+| **sandbox** | `skynet_agents/sandbox.py` | `bwrap`: rw ровно `/agent` ← `agents/<agent_id>/`, `/session` ← `runs/<exec>/` и (для pi) `/sessions`; остальное read-only (`/usr`, часть `/etc`, runtime-пути: Python, Node, пакет pi); `--unshare-net/pid/ipc/uts`, `--cap-drop ALL`, `--clearenv`; UDS прокси, egress и моста — `ro-bind`; scoped-токен — memfd `--args`; `ulimit -t/-f/-u/-n`; tmpfs; `cwd` задаёт харнесс. Нет `bwrap` — `SandboxError` (ADR 0005) |
+| **forwarder** | `skynet_agents/forwarder.py` | мосты внутри песа (stdlib): `:18777` → `/session/llm_proxy.sock`, `:18778` → `/session/egress_net.sock` (квота), `:18779` → `/session/skynet_tools.sock`; ready-файл после bind всех портов |
+| **proxy** | `skynet_agents/proxy.py` | LLM-прокси на UDS — единственный держатель `LLM_API_KEY` (ADR 0002): scoped-токен `{agent, user, exec, exp, + claims моста}`, fallback по `LLM_MODELS` до первого байта, SSE-транзит, `usage`, окна USD по автору и бюджет прогона (ADR 0004) |
 | **egress** | `skynet_agents/egress.py` | forward-proxy на UDS (ADR 0003): CONNECT и absolute-form, все адреса после DNS `is_global`, подключение к проверенному IP, счётчики в `/stats` |
-| **probe** | `skynet_agents/probe.py` + `scripts/sandbox_probe.py` | `ProbeHarness` (M2): щуп в песе — нет секретов в `env`, `/agent` и `/session` rw, `/usr` ro, хостовые пути отсутствуют, localhost навеса недоступен, egress `403` на loopback, нет прямого интернета, LLM-прокси отвечает через мост; `/tmp`, rlimits. Отчёт JSON — как ответ |
+| **probe** | `skynet_agents/probe.py` + `scripts/sandbox_probe.py` | `ProbeHarness`: щуп в песе без LLM — изоляция, монтирования, оба прокси, ресурсы; отчёт JSON как ответ (`just smoke-sandbox`) |
 | **agents** | `skynet_agents/agents.py` | реестр из `agents/*/config.json` (`agent_id` = имя папки; `_template` и папки без конфига пропускаются): имя, пояс, `error_reply` |
-| **skynet** | `skynet_agents/skynet.py` | клиент API: `chats`, `publish_text` с повторами (транспорт/5xx — тот же `message_id`; `duplicate` — результат, не ошибка; 4xx без повтора; `400` на HTML — plain-повтор). `ChatCache` — названия чатов, отказ не мешает прогону |
-| **store** | `skynet_agents/store.py` | SQLite WAL, миграции по `PRAGMA user_version`: `runs`, `messages_out`, `usage` |
-| **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует; `sandbox_runtime_paths` по умолчанию — дерево реального интерпретатора |
-| **эмуляторы** | `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | API агента по контракту и OpenAI-совместимый роутер — в тестах и отдельными процессами; навес их не импортирует |
+| **skynet** | `skynet_agents/skynet.py` | клиент API: `chats`, `publish_text`, `publish_file` (multipart), `history`, `download_file`; повторы по контракту (транспорт/5xx — тот же `message_id`; `duplicate` — результат; 4xx без повтора). `ChatCache` — названия и состав чатов агента |
+| **store** | `skynet_agents/store.py` | SQLite WAL, миграции по `PRAGMA user_version` (3): `runs` (+ `session`), `messages_out`, `usage` |
+| **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует; `pi_runtime()` (fail-closed), `sandbox_runtime_paths` по умолчанию — Python + Node + `PI_PACKAGE_DIR` |
+| **эмуляторы** | `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | API агента по контракту и OpenAI-совместимый роутер (в т.ч. сценарии с вызовами инструментов) — в тестах и отдельными процессами; навес их не импортирует |
 
 ## 2. Поток прогона
 
 1. Skynet шлёт задачу; app проверяет Bearer, тело, агента; `claim_request` → `202`.
 2. Диспетчер ставит задачу в очередь агента; рабочий берёт её, когда агент свободен и есть слот пула.
-3. Раннер: названия чатов → `runs/<exec>/task.md` → харнесс с таймаутом. Для харнесса в песе —
-   `SandboxSpec` (папка агента, каталог прогона, runtime-пути, UDS прокси, квоты), `bwrap.argv` в артефактах.
-4. Ответ: `render_parts` — части по абзацам ≤16 000; каждая часть — своя публикация со своим `message_id`,
-   первая — с `reply_to_message_id` задачи; `parse_mode: html`; при `400` — та же публикация plain-текстом.
-5. Статусы прогона: `posted`, `duplicate`, `error` (харнесс не ответил, опубликован `error_reply`),
-   `publish_failed`, `dropped`. Всё пишется в `runs`/`messages_out` и видно в `/stats`.
+3. Раннер: названия чатов → вложения обращения (и альбом) в `runs/<exec>/inbox/` → `task.md` (заголовок,
+   каталоги, файлы, правила) → харнесс с таймаутом. Для pi — `SandboxSpec` (папка агента, каталог прогона,
+   сессии агента, runtime-пути, три UDS, квоты), `bwrap.argv` и `events.jsonl` в артефактах.
+4. pi в песе: системный промпт pi + `AGENTS.md` агента; задача — единственный prompt; модель — только через
+   прокси; действия в чате — только через мост (`agent` и чат подставляет навес).
+5. Ответ: правило финала (пустой после отправленного — ничего; короткий после отправленного — ничего; иначе
+   `render_parts`), затем файлы из `outbox/`. Каждая публикация — свой `message_id`, первая — с
+   `reply_to_message_id` задачи (если агент ещё ничего не отправил); `parse_mode: html`; при `400` — plain.
+6. Статусы: `posted`, `duplicate`, `error` (`error_reply` опубликован), `limit` (429 от прокси, `error_reply`),
+   `publish_failed`, `dropped`. Всё в `runs`/`messages_out` и в `/stats`.
 
-## 3. Пес (ADR 0003, 0005)
+## 3. Пес (ADR 0003, 0005, 0007)
 
-Внутри: `/agent` (rw, папка агента: `AGENTS.md`, память, `schedule.json`), `/session` (rw, каталог прогона),
-`/runner/forwarder.py`, `/runner/<скрипт харнесса>`, `/tmp` (tmpfs `TMPFS_MB`), `/usr` и часть `/etc` ro,
-runtime-пути харнесса ro. Env: `HOME=/tmp` (харнесс может задать своё), `HTTP(S)_PROXY=127.0.0.1:18778`,
-`NO_PROXY=127.0.0.1,localhost`, `GIT_CONFIG_GLOBAL=/dev/null`; scoped-токен `SKYNET_AGENTS_PROXY_KEY` через
-memfd. Нет: токена Skynet, ключа LLM, ключа GitHub, папок других агентов, `$HOME` владельца (`~/.ssh` и т.п.
-проверяет щуп). Ресурсы: `ulimit -t` = `RUN_TIMEOUT`, `-f` = `MAX_FILE_MB`, `-u` = `MAX_PROCS`; квота egress
-`EGRESS_QUOTA_MB` на прогон.
+Внутри: `/agent` (rw: `AGENTS.md`, память, `schedule.json`; cwd pi), `/session` (rw: `work/` черновик,
+`inbox/` скачанное, `outbox/` на отправку, `pi-agent/` конфигурация pi, сокеты), `/sessions` (rw, только pi:
+сессии своего агента), `/runner/forwarder.py`, `/runner/skynet_tools.js`, `/tmp` (tmpfs `TMPFS_MB`), `/usr` и
+часть `/etc` ro, runtime-пути ro. Env: `HOME=/tmp`, `HTTP(S)_PROXY=127.0.0.1:18778`, `NO_PROXY=127.0.0.1,localhost`,
+`GIT_CONFIG_GLOBAL=/dev/null`, `PI_OFFLINE=1`, `SKYNET_AGENTS_TOOLS_URL`; scoped-токен `SKYNET_AGENTS_PROXY_KEY`
+через memfd. Нет: токена Skynet, ключа LLM, ключа GitHub, папок других агентов, `$HOME` владельца, `.pi/`
+папки агента как исполняемой конфигурации (`--no-approve`). Ресурсы: `ulimit -t` = `RUN_TIMEOUT`, `-f` =
+`MAX_FILE_MB`, `-u` = `MAX_PROCS`; квота egress `EGRESS_QUOTA_MB` на прогон.
 
-## 4. LLM-прокси (ADR 0002, 0004)
+## 4. Мост инструментов (ADR 0006) — внутренний контракт
+
+Unix-сокет `<PROXY_UDS>.tools`, в песе `http://127.0.0.1:18779`, `Authorization: Bearer <scoped-токен>`
+(claims `exec` должен быть зарегистрирован харнессом). Ответы: `200` с JSON инструмента; ошибка —
+`{"error": {"code", "message"}}` с HTTP 401 (`invalid_token`), 403 (`unknown_run`, `chat_forbidden`,
+`path_forbidden`), 400 (`text_required`, `caption_required`, `chat_required`), 404 (`file_not_found`),
+413 (`file_too_large`), 502 (`skynet_unreachable`); ошибки Skynet пробрасываются их кодом.
+
+| Инструмент | Тело | Результат |
+| --- | --- | --- |
+| `send_message` | `{text, chat_id?, thread_id?, reply_to?}` | `{ok, status, count}` или `{ok: false, status: "failed", error}` |
+| `send_file` | `{path, caption, kind?, chat_id?, reply_to?}` | то же; путь только `/session/…` или `/agent/…` |
+| `get_history` | `{chat_id?, date?, from?, to?, user_id?, files_only?, media_group_id?, limit?, cursor?}` | ответ Skynet (`messages`, `next_cursor`), `limit` по умолчанию 50, ≤500 |
+| `get_file` | `{file_id, chat_id?, name?}` | `{ok, path: "/session/inbox/<name>", size, mime_type}` |
+| `list_chats` | `{}` | `{ok, chats: [...]}` |
+
+## 5. LLM-прокси (ADR 0002, 0004)
 
 `POST /v1/chat/completions` (stream и нет), `GET /v1/models` на UDS `PROXY_UDS`. Проверка scoped-токена
 (HMAC, секрет в памяти навеса, TTL = `RUN_TIMEOUT` + 120 с). Окна час/день/неделя по `user`, бюджет прогона,
 `429 {"error":{"type":"limit_reached"|"execution_budget_exhausted","reset_at":…}}`. Fallback до первого байта:
 connect-ошибка, 429, 408, 5xx, нет первого байта за `UPSTREAM_TTFB_TIMEOUT`. `usage` на каждый вызов
-(reported/estimated), цена в микродолларах по `PRICE_*_PER_M`.
+(reported/estimated), цена в микродолларах по `PRICE_*_PER_M`. pi видит одну модель `skynet-agents/<первый из
+LLM_MODELS>`; 429 от прокси превращается навесом в статус `limit` и `error_reply`.
 
-## 5. Хранилище (SQLite, `DATA_DIR/skynet_agents.db`)
+## 6. Сессии (ADR 0007)
 
-`runs`, `messages_out`, `usage` — схема только в `store.py`; `runs/<exec>/{task.md, work/, bwrap.argv,
-stdout.jsonl, stderr.log}` — артефакты прогона. Токен и тексты переписки в лог не пишутся.
+`DATA_DIR/sessions/<agent_id>/<ts>_c<chat_id>.jsonl` (формат pi); в песе `/sessions`. Перед прогоном файл
+старше `SESSION_IDLE_TTL_H` переносится в `archive/`, pi создаёт новый. Контекст: `contextWindow` =
+`SESSION_MAX_CONTEXT_TOKENS` + 16384, встроенное сжатие (`keepRecentTokens` 20000). Ретеншн: `runs/` и
+`archive/` старше `RUN_RETENTION_DAYS` удаляются при старте и раз в сутки; живые сессии не трогаются.
 
-## 6. Конфигурация (`.env`, не в репо)
+## 7. Хранилище (SQLite, `DATA_DIR/skynet_agents.db`)
+
+`runs` (`request_id`, `exec_id`, `agent`, `chat_id`, `thread_id`, `source`, `status`, `started`, `finished`,
+`error`, `session`), `messages_out` (`kind` html|plain|file), `usage` — схема только в `store.py`. Артефакты
+`runs/<exec>/{task.md, work/, inbox/, outbox/, pi-agent/, events.jsonl, stderr.log, bwrap.argv}`. Токен и
+тексты переписки в лог не пишутся.
+
+## 8. Конфигурация (`.env`, не в репо)
 
 `AGENTS_AUTH_TOKEN` (обязателен), `SKYNET_API_URL`, `PUBLISH_RETRIES`, `MAX_TEXT_CHARS`, `AGENTS_DIR`,
 `DATA_DIR`, `LISTEN_API`, `MAX_CONCURRENT_RUNS`, `RUN_TIMEOUT`, `ERROR_REPLY`, `SKYNET_AGENTS_HARNESS`
 (`echo|probe|pi`), `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODELS`, `PRICE_*_PER_M`, `MODEL_PRICE_MULTIPLIERS`,
 `LIMIT_USD_PER_HOUR/DAY/WEEK`, `EXEC_MAX_CALLS`, `EXEC_MAX_USD`, `UPSTREAM_TTFB_TIMEOUT`, `PROXY_UDS`
-(+ `EGRESS_UDS` или `<PROXY_UDS>.net`), `EGRESS_QUOTA_MB`, `TMPFS_MB`, `MAX_FILE_MB`, `MAX_PROCS`,
-`SANDBOX_RUNTIME_PATHS`. Полный список — `.env.example`.
+(мост — `<PROXY_UDS>.tools`; egress — `EGRESS_UDS` или `<PROXY_UDS>.net`), `EGRESS_QUOTA_MB`, `TMPFS_MB`,
+`MAX_FILE_MB`, `MAX_PROCS`, `SANDBOX_RUNTIME_PATHS`, `PI_PACKAGE_DIR`, `PI_CLI`, `NODE_BIN`,
+`SESSION_IDLE_TTL_H`, `SESSION_MAX_CONTEXT_TOKENS`, `MAX_INBOX_FILES`, `SHORT_FINAL_CHARS`,
+`RUN_RETENTION_DAYS`. Полный список — `.env.example`.
 
-## 7. Проверки
+## 9. Проверки
 
 `just lint`, `just test` (без сети: эмуляторы через `httpx.ASGITransport`; при наличии `bwrap` — и настоящий
-пес), `ruff format --check`, `just smoke` (6 сквозных: процесс навеса против процесса эмулятора),
-`just smoke-sandbox` (настоящий bwrap: щуп в песе → форвардеры → прокси → мок-роутер; egress `403` на loopback;
-весь навес отвечает отчётом щупа). Мок доказывает механику, не интеграцию: живая проба против настоящего
-Skynet — только на проде, владельцем (`just probe <agent> --chat-id <id>`).
+пес, при наличии pi — и настоящий pi), `ruff format --check`, `just smoke` (6 сквозных: процесс навеса против
+процесса эмулятора), `just smoke-sandbox` (настоящий bwrap: щуп → форвардеры → прокси → мок-роутер),
+`just smoke-pi` (настоящий pi в настоящем bwrap: ответ через прокси с `AGENTS.md` агента в промпте,
+`send_message` и `get_history` через мост, продолжение сессии, `limit`, весь навес). Мок доказывает механику, не
+интеграцию: живая проба против настоящего Skynet — только на проде, владельцем (`just probe <agent> --chat-id <id>`).
 
-## 8. Чего нет (следующие этапы — `spec.md` §5)
+## 10. Чего нет (следующие этапы — `spec.md` §5)
 
-pi за интерфейсом, инструменты Skynet, сессии, файлы, история (M3); память и git-синхронизация (M4);
-расписание, Docker, CI, runbook (M5).
+Память и git-синхронизация (M4); расписание, Docker, CI, runbook, README «запустить локально» (M5); скиллы
+и расширения агентов, пред-проверка лимита до запуска песа — `backlog.md`.

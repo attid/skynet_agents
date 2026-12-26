@@ -46,6 +46,13 @@ smoke-sandbox:
     @command -v bwrap >/dev/null || { echo "bwrap (bubblewrap) is not installed: no run without isolation" >&2; exit 2; }
     uv run --group dev pytest -q -m sandbox tests/test_sandbox_smoke.py
 
+# The real pi in the real bubble: answer through the proxy, a message through the tools bridge,
+# a session that continues, the whole навес. Needs bwrap and a pi install (PI_PACKAGE_DIR).
+smoke-pi:
+    @command -v bwrap >/dev/null || { echo "bwrap (bubblewrap) is not installed: no run without isolation" >&2; exit 2; }
+    @uv run --group dev python -c "import shutil; from skynet_agents.config import discover_pi_package_dir; import sys; sys.exit(0 if shutil.which('node') and discover_pi_package_dir() else 1)" || { echo "pi is not installed (PI_PACKAGE_DIR or ~/.pi/agent/install)" >&2; exit 2; }
+    uv run --group dev pytest -q -m pi tests/test_sandbox_smoke.py
+
 # Mock OpenAI-compatible router as a process (for manual runs against the LLM proxy)
 mock-router *args:
     uv run python scripts/mock_upstream.py {{args}}
