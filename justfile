@@ -22,11 +22,20 @@ test:
 # lint + test
 check: lint test
 
+# --- runtime (M1) ---
+
+# Run the навес locally on LISTEN_API (.env: AGENTS_AUTH_TOKEN, SKYNET_API_URL, ...)
+run:
+    uv run python -m skynet_agents
+
+# Live probe of the Skynet agents API in the owner's test chat (owner's command only; nothing without --chat-id)
+probe agent *args:
+    uv run python scripts/probe_skynet.py {{agent}} {{args}}
+
 # --- planned (appear with their milestone; see docs/spec.md §5) ---
-# run:    uv run skynet_agents                        — M1
-# mock:   mock Skynet API + OpenAI-compatible mock router — M1/M2
+# mock:   mock Skynet API + OpenAI-compatible mock router — M2
 # smoke:  harness in bwrap -> proxy -> egress -> mocks — M2
-# probe:  live probe of the Skynet agent API in the owner's test chat — M1
+# build:  docker image — M5
 
 # --- cleanup ---
 

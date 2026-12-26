@@ -12,7 +12,7 @@ Harness («навес») для внешних агентов Skynet: один �
 - [x] каркас репозитория: правила (`AGENTS.md`, `AI_FIRST.md`), `docs/`, шаблон папки агента
 - [x] контракт Skynet вычитан; решения о харнессе (pi, ADR 0001) и расписании приняты
 - [ ] спецификация (ТЗ) согласована — `docs/spec.md` v0.2 (черновик)
-- [ ] **M1** навес без песа: приём задач, диспетчер, раннер, echo-харнесс, клиент API Skynet, SQLite — план `docs/plans/2026-12-26-m1.md`
+- [x] **M1** навес без песа: приём задач, диспетчер, раннер, echo-харнесс, клиент API Skynet, Markdown → HTML, SQLite — `docs/plans/2026-12-26-m1.md`
 - [ ] **M2** пес: bwrap, LLM-прокси, egress-прокси
 - [ ] **M3** харнесс за интерфейсом, инструменты Skynet, сессии, файлы
 - [ ] **M4** память и git-синхронизация
@@ -28,25 +28,31 @@ Harness («навес») для внешних агентов Skynet: один �
 | `docs/contracts/` | Контракт Skynet ↔ Harness (копия, только чтение) |
 | `docs/backlog.md`, `docs/plans/`, `docs/adr/` | Открытые вопросы, планы с критериями, решения |
 | `docs/runbooks/production.md` | Прод |
-| `skynet_agents/` | Код навеса (пока пуст) |
+| `skynet_agents/` | Код навеса (M1: app, dispatcher, runner, harness, agents, skynet, store, config) |
 | `agents/` | Файлы агентов: `agents/<agent_id>/` на каждого и шаблон `_template/` |
 | `justfile` | Операционные команды (`just`, `just lint`, `just test`) |
 | `.env.example` | Env template (имена — черновик до M1) |
 
-## Как это устроено (коротко)
-
-Skynet присылает задачу на `POST /v1/messages` → навес ставит прогон в очередь («один прогон на агента») → харнесс
-в песе видит только папку своего агента → финальный текст прогона уходит в чат всегда, дополнительные сообщения и
-файлы — через инструменты `send_message` / `send_file` → изменения памяти агента коммитятся и уходят в GitHub.
-Подробности и критерии — `docs/spec.md`.
-
 ## Quick start (dev)
 
 ```bash
-uv sync --group dev      # Python 3.14 + uv
-just                     # список рецептов
-just lint && just test   # пока проверять нечего — появятся с M1
+uv sync --group dev
+cp .env.example .env          # минимум: AGENTS_AUTH_TOKEN (общий с Skynet)
+mkdir -p agents/vasya && cp agents/_template/config.json agents/vasya/config.json   # и поправьте agent_id
+just                             # список рецептов
+just check                       # lint + 44 теста на моке Skynet, без сети
+just run                         # навес на LISTEN_API; URL указать в записи агента в Skynet
 ```
+
+Живая проба API Skynet (только по команде владельца, в тестовый чат): `just probe vasya --chat-id <id>`.
+
+## Как это устроено (коротко)
+
+Skynet присылает задачу на `POST /v1/messages` → навес отвечает `202` за секунды и ставит прогон в очередь
+(«один прогон на агента») → харнесс (пока echo; в M3 — pi в песе, видит только папку своего агента) → финальный
+текст прогона уходит в чат всегда (Markdown → HTML Telegram, части ≤16 000, повторы тем же `message_id`),
+дополнительные сообщения и файлы — через инструменты `send_message` / `send_file` (M3) → изменения памяти
+агента коммитятся и уходят в GitHub (M4). Факты — `docs/architecture.md`, требования — `docs/spec.md`.
 
 ## Запустить агента локально (для участника чата)
 
