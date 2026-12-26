@@ -5,4 +5,4 @@
 
 | Файл | Источник | Скопировано |
 | --- | --- | --- |
-| `skynet-agent-api.md` | `skynet_bot/docs/contracts/skynet-agent-api.md` | 2026-12-26, не вычитан на момент копии |
+| `skynet-agent-api.md` | `skynet_bot/docs/contracts/skynet-agent-api.md` | 2026-12-26, вычитан; `spec.md` §4 — по нему |

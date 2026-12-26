@@ -30,10 +30,11 @@
 | --- | --- |
 | `agent_id` | Латиница, совпадает с именем папки и с `agent_id` в API Skynet |
 | `display_name` | Как к агенту обращаются в чате |
+| `timezone` | Рабочий пояс агента (IANA, например `Europe/Podgorica`): по умолчанию для `schedule.json` и для времени в `AGENTS.md`; история Skynet — в UTC |
 | `model` | `provider` (OpenAI-совместимый) и `name` |
 | `tools` | Разрешённые инструменты харнесса |
 | `run_timeout_sec` | Таймаут прогона |
 | `error_reply` | Ответ навеса при ошибке, таймауте, лимите |
 
-`schedule.json`: `{"jobs": [{"cron": "0 9 * * 1", "tz": "Europe/Moscow", "task": "текст задания"}]}` — пустой список,
-пока никто не попросил.
+`schedule.json`: `{"jobs": [{"cron": "0 9 * * 1", "tz": "Europe/Podgorica", "task": "текст задания"}]}` — пустой список,
+пока никто не попросил; `tz` можно опустить — берётся `timezone` агента.

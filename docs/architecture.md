@@ -9,8 +9,10 @@
 | Компонент | Файл | Состояние |
 | --- | --- | --- |
 | Правила репозитория | `AGENTS.md`, `AI_FIRST.md` | есть |
-| Спецификация (ТЗ) | `docs/spec.md` | черновик, ждёт согласования |
-| Контракт Skynet | `docs/contracts/skynet-agent-api.md` | копия из `skynet_bot` от 2026-12-26 |
+| Спецификация (ТЗ) | `docs/spec.md` | v0.2 — после вычитки контракта; черновик, ждёт согласования |
+| Контракт Skynet | `docs/contracts/skynet-agent-api.md` | копия из `skynet_bot` от 2026-12-26, вычитан |
+| Решение о харнессе | `docs/adr/0001-pi-behind-harness-interface.md` | принято: pi за интерфейсом `Harness` |
+| План M1 | `docs/plans/2026-12-26-m1.md` | ждёт «ок» владельца |
 | Шаблон папки агента | `agents/_template/` | есть, формат `config.json`/`schedule.json` предварительный |
 | Пакет навеса | `skynet_agents/` | пустой (`__init__.py`) |
 | Операционные команды | `justfile` | `lint`/`test` — заготовки до первого кода |

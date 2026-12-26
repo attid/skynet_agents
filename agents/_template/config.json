@@ -1,6 +1,7 @@
 {
   "agent_id": "template",
   "display_name": "Шаблон",
+  "timezone": "Europe/Podgorica",
   "model": {
     "provider": "openai-chat",
     "name": "glm-4.6"
