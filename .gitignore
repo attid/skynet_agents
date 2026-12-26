@@ -1,0 +1,27 @@
+# secrets — never commit
+.env
+*.secret
+agents/*/.secrets/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# runtime state (sessions, work dirs, caches, sqlite, live clone of the agents repo)
+data/
+agents/*/sessions/
+agents/*/work/
+*.db
+*.db-wal
+*.db-shm
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store

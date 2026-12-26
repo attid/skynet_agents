@@ -1,0 +1,12 @@
+{
+  "agent_id": "template",
+  "display_name": "Шаблон",
+  "model": {
+    "provider": "openai-chat",
+    "name": "glm-4.6"
+  },
+  "tools": ["read", "write", "edit", "bash", "grep", "find"],
+  "memory_max_lines": 150,
+  "run_timeout_sec": 900,
+  "error_reply": "Не смог ответить (внутренняя ошибка). Попробуйте позже."
+}
