@@ -176,6 +176,7 @@ class RunEvents:
     compactions: int = 0
     retries: int = 0
     aborted: bool = False
+    bad_lines: int = 0  # lines of the stream that were not events
 
 
 def _texts(message: dict[str, Any]) -> str:
@@ -194,11 +195,15 @@ def parse_events(out: bytes) -> RunEvents:
     r = RunEvents()
     for line in out.split(b"\n"):
         line = line.strip()
+        if not line:
+            continue
         if not line.startswith(b"{"):
+            r.bad_lines += 1
             continue
         try:
             e = json.loads(line)
         except ValueError:
+            r.bad_lines += 1
             continue
         t = e.get("type")
         if t == "message_end":
@@ -315,6 +320,13 @@ class PiHarness:
         (inp.run_dir / "events.jsonl").write_bytes(out)
         (inp.run_dir / "stderr.log").write_bytes(err)
         events = parse_events(out)
+        if events.bad_lines:
+            log.warning(
+                "agent=%s exec=%s pi: %d line(s) of the event stream were not events",
+                inp.agent.agent_id,
+                inp.exec_id[:8],
+                events.bad_lines,
+            )
         meta = {
             "duration_s": round(time.time() - t0, 1),
             "exit_code": code,
@@ -324,6 +336,7 @@ class PiHarness:
             "tool_errors": events.tool_errors,
             "compactions": events.compactions,
             "retries": events.retries,
+            "bad_lines": events.bad_lines,
         }
         if code != 0:
             tail = err.decode("utf-8", "replace")[-500:]

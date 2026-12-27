@@ -264,8 +264,10 @@ async def _pump(
                 c.bytes_out += len(chunk)
             dst.write(chunk)
             await dst.drain()
-    except Exception:  # noqa: BLE001
-        pass
+    except asyncio.IncompleteReadError, ConnectionError, TimeoutError:
+        pass  # the normal end of a connection: EOF, a reset, or the idle timeout
+    except Exception as e:  # noqa: BLE001 — a bug here would otherwise be invisible
+        log.warning("egress pump (up=%s): unexpected error: %r", up, e)
     finally:
         try:
             dst.close()

@@ -287,6 +287,7 @@ class ScheduleFile:
 @dataclass
 class AgentState:
     problems: list[str] = field(default_factory=list)  # what is wrong with the file right now
+    reported: set[str] = field(default_factory=set)  # problems already written to the log
     notices: list[str] = field(default_factory=list)  # one-time events, until the agent's next run
     jobs: int = 0
     next_utc: datetime | None = None
@@ -388,7 +389,7 @@ class Scheduler:
         schedule = ScheduleFile(agent.directory / "schedule.json", agent.timezone)
         jobs, problems = schedule.read()
         state = self._agents.setdefault(agent.agent_id, AgentState())
-        state.problems, state.jobs = problems, len(jobs)
+        state.problems, state.jobs = list(problems), len(jobs)
         allowed = await self.chats.titles(agent.agent_id) if (jobs and self.chats) else {}
         local_now = now.astimezone(ZoneInfo(agent.timezone)).replace(tzinfo=None)
         due: list[RunTask] = []
@@ -433,6 +434,10 @@ class Scheduler:
         state.next_utc = min(nexts) if nexts else None
         current = {job.key for job in jobs}
         state.seen = {k: v for k, v in state.seen.items() if k in current}
+        for text in state.problems:  # each problem once, until it is gone
+            if text not in state.reported:
+                log.warning("agents/%s: schedule.json: %s", agent.agent_id, text[:300])
+        state.reported = set(state.problems)
         return due
 
     @staticmethod

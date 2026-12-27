@@ -212,9 +212,25 @@ class ToolBridge:
                 return host
         raise BridgeError(403, "path_forbidden", "only /session and /agent are readable")
 
-    def _skynet_error(self, e: Exception) -> BridgeError:
+    def _skynet_error(self, e: Exception, tool: str, ctx: dict[str, Any]) -> BridgeError:
+        """The model gets the code; the operator gets a line with the run behind it."""
         if isinstance(e, SkynetApiError):
+            log.warning(
+                "bridge: %s -> skynet %d %s (agent=%s exec=%s)",
+                tool,
+                e.status,
+                e.code,
+                ctx["claims"]["agent"],
+                ctx["exec_id"][:8],
+            )
             return BridgeError(e.status, e.code)
+        log.warning(
+            "bridge: %s -> skynet unreachable: %r (agent=%s exec=%s)",
+            tool,
+            e,
+            ctx["claims"]["agent"],
+            ctx["exec_id"][:8],
+        )
         return BridgeError(502, "skynet_unreachable", "Skynet did not answer")
 
     # -- the app -----------------------------------------------------------------------
@@ -287,7 +303,7 @@ class ToolBridge:
                     cursor=body.cursor,
                 )
             except (SkynetApiError, SkynetTransportError) as e:
-                raise self._skynet_error(e) from e
+                raise self._skynet_error(e, "get_history", ctx) from e
 
         @app.post("/tools/get_file")
         async def get_file(request: Request, body: GetFileIn) -> dict[str, Any]:
@@ -299,7 +315,7 @@ class ToolBridge:
                     agent=t.agent, chat_id=t.chat_id, file_id=body.file_id
                 )
             except (SkynetApiError, SkynetTransportError) as e:
-                raise self._skynet_error(e) from e
+                raise self._skynet_error(e, "get_file", ctx) from e
             name = _safe_name(body.name or "", "file")
             if "." not in name and mime:  # unnamed photos and voice: give them their extension
                 ext = mimetypes.guess_extension(mime)
@@ -342,10 +358,11 @@ class ToolBridge:
             if not claims:
                 self.counters.denied += 1
                 raise BridgeError(401, "invalid_token", "bad or expired execution token")
+            ctx = {"claims": claims, "exec_id": str(claims["exec"])}
             try:
                 chats = await self.client.chats(str(claims["agent"]))
             except (SkynetApiError, SkynetTransportError) as e:
-                raise self._skynet_error(e) from e
+                raise self._skynet_error(e, "list_chats", ctx) from e
             return {"ok": True, "chats": chats}
 
         return app
@@ -359,6 +376,14 @@ class ToolBridge:
             self.counters.failed += 1
             rows = self.store.messages_for(ctx["target"].request_id)
             last_error = next((r["error"] for r in reversed(rows) if r["status"] == "failed"), None)
+            log.warning(
+                "bridge: %s failed agent=%s exec=%s chat=%s: %s",
+                kind,
+                ctx["claims"]["agent"],
+                ctx["exec_id"][:8],
+                ctx["target"].chat_id,
+                last_error or "delivery_failed",
+            )
             return {
                 "ok": False,
                 "status": "failed",

@@ -103,7 +103,15 @@ async def fetch_inbox(
                 agent=inp.agent.agent_id, chat_id=inp.chat_id, file_id=file_id
             )
         except (SkynetApiError, SkynetTransportError) as e:
-            files.append(InboxFile(name=name, error=str(getattr(e, "code", None) or e)[:120]))
+            code = str(getattr(e, "code", None) or e)[:120]
+            log.info(
+                "agent=%s exec=%s inbox: %s not fetched (%s)",
+                inp.agent.agent_id,
+                inp.exec_id[:8],
+                name,
+                code,
+            )
+            files.append(InboxFile(name=name, error=code))
             continue
         safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "file"
         (inbox_dir / safe).write_bytes(data)

@@ -172,17 +172,61 @@ def prune_artifacts(data_dir: Path, days: int, *, now: float | None = None) -> d
     return removed
 
 
+def _server_died(name: str) -> Callable[[asyncio.Task[None]], None]:
+    """A proxy server that stops on its own is the last thing to go unnoticed: every run fails
+    after it, with a symptom but no cause. Say it, with the exception."""
+
+    def _done(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error(
+                "%s: the server stopped on its own: %r — runs will fail until restart", name, exc
+            )
+
+    return _done
+
+
+async def retention_loop(data_dir: Path, days: int, interval: float = 86400.0) -> None:
+    """Retention once a day; an error is written and the clock keeps going."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            removed = prune_artifacts(data_dir, days)
+            if removed["runs"] or removed["sessions"]:
+                log.info("retention: removed %s", removed)
+        except Exception:  # noqa: BLE001
+            log.exception("retention failed: will try again next time")
+
+
 async def _serve_proxy(app: Any, uds: Path) -> tuple[asyncio.Task[None], uvicorn.Server]:
+    """Serve an app on a Unix socket; without the socket there is no навес: fail at startup with
+    the cause, never continue into runs that cannot work."""
     if uds.exists():
         uds.unlink()
     uds.parent.mkdir(parents=True, exist_ok=True)
     cfg = uvicorn.Config(app, uds=str(uds), log_level="warning", lifespan="off", access_log=False)
     server = uvicorn.Server(cfg)
-    task = asyncio.create_task(server.serve(), name="proxy-server")
-    for _ in range(100):  # wait for the socket
-        if uds.exists():
+    task = asyncio.create_task(server.serve(), name=f"serve:{uds.name}")
+    for _ in range(100):  # up to 5 s: the socket, or the server dying
+        if uds.exists() or task.done():
             break
         await asyncio.sleep(0.05)
+    if not uds.exists():
+        exc: BaseException | None = None
+        if task.done():
+            try:
+                task.result()
+            except BaseException as e:  # noqa: BLE001 — reported below
+                exc = e
+        else:
+            server.should_exit = True
+            await asyncio.wait_for(task, 10)
+        raise RuntimeError(
+            f"cannot serve {uds}: the server did not start ({exc or 'no socket in 5 s'})"
+        ) from exc
+    task.add_done_callback(_server_died(str(uds)))
     os.chmod(uds, 0o660)
     return task, server
 
@@ -273,12 +317,9 @@ def create_app(
         if pruned["runs"] or pruned["sessions"]:
             log.info("retention: removed %s", pruned)
 
-        async def daily() -> None:  # retention once a day
-            while True:
-                await asyncio.sleep(86400)
-                prune_artifacts(settings.data_dir, settings.run_retention_days)
-
-        daily_task = asyncio.create_task(daily(), name="retention")
+        daily_task = asyncio.create_task(
+            retention_loop(settings.data_dir, settings.run_retention_days), name="retention"
+        )
 
         git = GitSync(settings)
         await git.probe()  # off, or where the repository and its remote are

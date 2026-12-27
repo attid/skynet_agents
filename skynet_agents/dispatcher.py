@@ -52,9 +52,22 @@ class Dispatcher:
         q.put_nowait(task)
         worker = self._workers.get(task.agent)
         if worker is None or worker.done():
-            self._workers[task.agent] = asyncio.create_task(
-                self._worker(task.agent), name=f"agent-{task.agent}"
-            )
+            fresh = asyncio.create_task(self._worker(task.agent), name=f"agent-{task.agent}")
+            fresh.add_done_callback(self._worker_done(task.agent))
+            self._workers[task.agent] = fresh
+
+    def _worker_done(self, agent: str) -> Callable[[asyncio.Task[None]], None]:
+        """Per-run errors are logged where they happen; a worker that breaks outside that
+        (the queue itself) would otherwise just vanish with its task."""
+
+        def _done(task: asyncio.Task[None]) -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                log.error("worker for %s stopped on its own: %r", agent, exc)
+
+        return _done
 
     def in_progress(self, agent: str) -> bool:
         return agent in self._running

@@ -209,6 +209,11 @@ def create_proxy_app(
     url = settings.llm_base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {settings.llm_api_key}"}
 
+    def refuse(status: int, typ: str, message: str, who: str = "-", **extra: Any) -> JSONResponse:
+        """A refusal is an event the operator must see: the client only gets the code."""
+        log.warning("proxy: %d %s [%s] %s", status, typ, who, message[:160])
+        return _err(status, typ, message, **extra)
+
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
         return {
@@ -262,17 +267,17 @@ def create_proxy_app(
         auth = request.headers.get("authorization", "")
         claims = minter.verify(auth[7:]) if auth.startswith("Bearer ") else None
         if not claims:
-            return _err(401, "invalid_token", "bad or expired execution token")
+            return refuse(401, "invalid_token", "bad or expired execution token")
+        agent, user, exec_id = str(claims["agent"]), str(claims["user"]), str(claims["exec"])
+        who = f"agent={agent} user={user} exec={exec_id[:8]}"
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
-            return _err(400, "bad_request", "body is not JSON")
+            return refuse(400, "bad_request", "body is not JSON", who)
         requested = str(body.get("model") or (models[0] if models else ""))
         if requested not in models:
-            return _err(400, "model_not_found", f"model {requested!r} is not in LLM_MODELS")
+            return refuse(400, "model_not_found", f"model {requested!r} is not in LLM_MODELS", who)
         chain = models[models.index(requested) :]
-
-        agent, user, exec_id = str(claims["agent"]), str(claims["user"]), str(claims["exec"])
         is_stream = bool(body.get("stream"))
         now = time.time()
 
@@ -282,10 +287,11 @@ def create_proxy_app(
                 used, oldest = store.user_cost_since(user, now - window)
                 if used >= int(limits[name] * 1e6):
                     reset_at = (oldest + window) if oldest else now + window
-                    return _err(
+                    return refuse(
                         429,
                         "limit_reached",
                         f"Лимит за {name} исчерпан.",
+                        who,
                         window=name,
                         reset_at=reset_at,
                         limit_usd=limits[name],
@@ -293,10 +299,11 @@ def create_proxy_app(
                     )
         calls, spent = store.exec_spend(exec_id)
         if calls >= settings.exec_max_calls or spent >= int(settings.exec_max_usd * 1e6):
-            return _err(
+            return refuse(
                 429,
                 "execution_budget_exhausted",
                 f"Run budget exhausted: {calls} calls, {spent / 1e6:.4f} USD",
+                who,
                 calls=calls,
                 used_usd=spent / 1e6,
             )
@@ -324,7 +331,7 @@ def create_proxy_app(
                         )
                         last_err = (r.status_code, text)
                         continue
-                    return _err(r.status_code, "upstream_error", text)
+                    return refuse(r.status_code, "upstream_error", text, who)
                 it = r.aiter_bytes()
                 try:
                     first = await it.__anext__()
@@ -360,7 +367,7 @@ def create_proxy_app(
                 last_err = (r.status_code, r.text[:300])
                 continue
             if r.status_code >= 400:
-                return _err(r.status_code, "upstream_error", r.text[:500])
+                return refuse(r.status_code, "upstream_error", r.text[:500], who)
             data = r.json()
             text = _content_text(data)
             _record(
@@ -379,6 +386,7 @@ def create_proxy_app(
             return JSONResponse(data)
 
         status, detail = last_err or (502, "no model in chain")
+        log.error("proxy: no model answered for %s: %d %s", who, status, detail[:200])
         _record(
             store,
             pricing,
@@ -392,7 +400,7 @@ def create_proxy_app(
             usage=None,
             text_chars=0,
         )
-        return _err(502, "upstream_unavailable", f"no model answered: {detail}")
+        return _err(502, "upstream_unavailable", f"no model answered: {detail}")  # logged above
 
     return app
 
