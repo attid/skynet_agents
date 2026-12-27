@@ -9,7 +9,6 @@ import asyncio
 import dataclasses
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -331,13 +330,16 @@ async def test_the_token_stays_out_of_argv_and_config(world: World) -> None:
     )
 
 
-def test_the_askpass_script_answers_from_the_env() -> None:
+def test_the_askpass_script_answers_from_the_env(tmp_path: Path) -> None:
+    """git runs GIT_ASKPASS as a program: the exec bit must survive checkout and COPY into the
+    image (on prod a 644 file gave `fatal: cannot exec ... Permission denied`)."""
     script = ROOT / "scripts" / "git_askpass.py"
+    assert os.access(script, os.X_OK), f"{script} must be executable (git update-index --chmod=+x)"
     env = {**os.environ, "GITHUB_TOKEN": "tok-from-env"}
 
     def ask(prompt: str) -> str:
         r = subprocess.run(  # noqa: S603
-            [sys.executable, str(script), prompt],
+            [str(script), prompt],  # directly: shebang and exec bit, as git does it
             capture_output=True,
             text=True,
             env=env,
@@ -348,3 +350,21 @@ def test_the_askpass_script_answers_from_the_env() -> None:
     assert ask("Username for 'https://github.com': ") == "x-access-token"
     assert ask("Password for 'https://x-access-token@github.com': ") == "tok-from-env"
     assert ask("password") == "tok-from-env"
+    # the real thing: git itself asks through the script (no helper, no terminal: askpass only)
+    clean = {
+        **env,
+        "GIT_ASKPASS": str(script),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "HOME": str(tmp_path),
+    }
+    r = subprocess.run(  # noqa: S603
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        capture_output=True,
+        text=True,
+        env=clean,
+        check=True,
+    )
+    assert "username=x-access-token" in r.stdout and "password=tok-from-env" in r.stdout
