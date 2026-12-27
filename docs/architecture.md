@@ -2,9 +2,12 @@
 
 Что реально построено на 2026-12-26: **M1** (приём задач, диспетчер, раннер, клиент API Skynet, SQLite),
 **M2** (пес, LLM-прокси, egress-прокси, щуп), **M3** (pi в песе за интерфейсом `Harness`, мост
-инструментов Skynet, сессии, файлы, история) и **M4** (память в каждом прогоне, синхронизация с GitHub
-через навес, проверка на секреты). Расписание, Docker, CI — не реализованы: `spec.md` §5, открытые
-вопросы — `backlog.md`, решения — `adr/`. Изменение контракта,
+инструментов Skynet, сессии, файлы, история), **M4** (память в каждом прогоне, синхронизация с GitHub
+через навес, проверка на секреты) и **M5** (расписание, локальный запуск, Docker-образ и CI, runbook).
+Все этапы `spec.md` §5 закрыты; открытые вопросы — `backlog.md`, решения — `adr/`.
+
+Два репозитория (ADR 0009): публичный `attid/skynet_agents` — код (этот файл), образ без агентов; закрытый
+`attid/skynet_agents_agents` — папки агентов, на проде примонтированы как `/agents` = `AGENTS_DIR`. Изменение контракта,
 владения данными или потока обязано обновлять этот файл в том же изменении (`AGENTS.md` §1).
 
 ## 1. Компоненты
@@ -38,11 +41,16 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 | **egress** | `skynet_agents/egress.py` | forward-proxy на UDS (ADR 0003): CONNECT и absolute-form, все адреса после DNS `is_global`, подключение к проверенному IP, счётчики в `/stats` |
 | **probe** | `skynet_agents/probe.py` + `scripts/sandbox_probe.py` | `ProbeHarness`: щуп в песе без LLM — изоляция, монтирования, оба прокси, ресурсы; отчёт JSON как ответ (`just smoke-sandbox`) |
 | **agents** | `skynet_agents/agents.py` | реестр из `agents/*/config.json` (`agent_id` = имя папки; `_template` и папки без конфига пропускаются): имя, пояс, `error_reply`, `memory_max_lines`; `refresh()` перед каждым прогоном — правка агентом своего `config.json` действует без перезапуска, сломанный файл держит предыдущий хороший конфиг |
+| **scheduler** | `skynet_agents/scheduler.py` | расписание агентов (spec §4.12): `schedule.json` перечитывается на каждом тике (`SCHEDULE_TICK_S`); cron (5 полей, встроенный разбор) и разовые `at`; `chat_id` задания проверяется по чатам агента; после простоя — одно срабатывание в пределах `SCHEDULE_GRACE_S`; прогон — `RunTask(source="schedule")` с ключом `schedule:<agent>:<i>:<время>`, публикуется с `request_id: null`; испорченный файл — алерт в `/stats.schedule` и замечание в следующей задаче; `replace()` — запись через мост после проверки |
+| **bridge** (+M5) | `skynet_agents/bridge.py` | + `POST /tools/get_schedule`, `POST /tools/set_schedule` — агент меняет расписание только так: каждое задание проверяется, при ошибке ничего не пишется (400 `invalid_schedule` с пояснением) |
 | **git_sync** | `skynet_agents/git_sync.py` | память ↔ GitHub (ADR 0008): выключено, пока `GIT_SYNC_ENABLED=1`; `before_run` — `pull --rebase --autostash -X theirs`; `after_run` — `add` разрешённых путей агента → `secrets_check` → коммит только этих путей (`memory(<agent>): request <id>`) → `push` (включая отложенные коммиты); всё под одним lock; любая ошибка — алерт в `/stats`, не сбой прогона |
 | **secrets_check** | `skynet_agents/secrets_check.py` | deny-list перед коммитом: точные значения секретов навеса + формы токенов; бинарные и >1 МиБ файлы не коммитятся; находка — файл, строка, имя паттерна, без значения |
 | **skynet** | `skynet_agents/skynet.py` | клиент API: `chats`, `publish_text`, `publish_file` (multipart), `history`, `download_file`; повторы по контракту (транспорт/5xx — тот же `message_id`; `duplicate` — результат; 4xx без повтора). `ChatCache` — названия и состав чатов агента |
 | **store** | `skynet_agents/store.py` | SQLite WAL, миграции по `PRAGMA user_version` (3): `runs` (+ `session`), `messages_out`, `usage` |
-| **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует; `pi_runtime()` (fail-closed), `sandbox_runtime_paths` по умолчанию — Python + Node + `PI_PACKAGE_DIR`; `git_sync_*`, `memory_max_lines` |
+| **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует (`from_env(require_token=False)` — для `bwrap-ok`); `pi_runtime()` (fail-closed), `sandbox_runtime_paths` по умолчанию — Python + Node + `PI_PACKAGE_DIR`; `git_sync_*`, `memory_max_lines`, `schedule_*` |
+| **`__main__`** | `skynet_agents/__main__.py` | `python -m skynet_agents` — сервис; `… bwrap-ok` — проверка песа на хосте/в контейнере (тот же `build_argv`, внутри python и `node cli.js --version`); выход 0 = `bwrap-ok` |
+| **образ и CI** | `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml` | `python:3.14-slim-bookworm` + bubblewrap + git + Node 24 + pi под `/usr/local` (под `/usr`, который и так в песе); uid 1000; compose с `security_opt: seccomp/apparmor/systempaths unconfined` и `./agents:/agents`; CI: тесты на каждом push, образ `ghcr.io/attid/skynet_agents` — при изменении системных файлов (ADR 0009) |
+| **run_local** | `scripts/run_local.py` | pi в `agents/<agent_id>/` без навеса (spec §4.15): тот же `AGENTS.md` и `MEMORY.md`, без инструментов Skynet, модель — из pi участника |
 | **эмуляторы** | `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | API агента по контракту и OpenAI-совместимый роутер (в т.ч. сценарии с вызовами инструментов) — в тестах и отдельными процессами; навес их не импортирует |
 
 ## 2. Поток прогона
@@ -62,7 +70,10 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 6. Статусы: `posted`, `duplicate`, `error` (`error_reply` опубликован), `limit` (429 от прокси, `error_reply`),
    `publish_failed`, `dropped`. Всё в `runs`/`messages_out` и в `/stats`.
 7. После прогона: коммит разрешённых файлов агента (если чисто от секретов) и `push` — в репозиторий, где лежит
-   `AGENTS_DIR` (клон `skynet_agents`; в проде — volume-клон того же репозитория).
+   `AGENTS_DIR` (на проде — закрытый клон `attid/skynet_agents_agents` в `/agents`).
+8. Расписание: тик планировщика → задание (`cron`/`at`, свой `chat_id` и пояс) → `store.claim_request` по ключу
+   → очередь агента → шаги 3–7 (`request_id: null`). Одно срабатывание после простоя в пределах 600 с; разовое
+   задание удаляется из файла; задание с чужим чатом или испорченный файл — алерт и замечание агенту.
 
 ## 3. Пес (ADR 0003, 0005, 0007)
 
@@ -148,7 +159,8 @@ LLM_MODELS>`; 429 от прокси превращается навесом в �
 весь навес). Git в тестах — временные репозитории с bare-«GitHub» (локальный путь). Мок доказывает механику, не
 интеграцию: живая проба против настоящего Skynet и GitHub — только на проде, владельцем.
 
-## 11. Чего нет (следующие этапы — `spec.md` §5)
+## 11. Чего нет
 
-Расписание, Docker-образ и volume-клон, CI, runbook, README «запустить локально» (M5); скиллы и расширения
-агентов, секреты агентов, пред-проверка лимита до запуска песа,дополнительные шаблоны deny-list — `backlog.md`.
+Все этапы `spec.md` §5 закрыты. Осталось из `backlog.md`: скиллы и расширения агентов, секреты агентов
+(`.secrets/`), пред-проверка лимита до запуска песа, дополнительные шаблоны deny-list, `llms.txt`, первые
+агенты (данные владельца — в закрытом репозитории). Непроверено до push'а владельца: CI на GitHub и прод.

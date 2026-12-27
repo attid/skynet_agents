@@ -139,6 +139,7 @@ async def run_task(
     harness: Harness,
     chats: ChatCache,
     git: GitSync | None = None,
+    extra_notes: list[str] | None = None,
 ) -> str:
     registry.refresh()  # the agent may have edited its config.json in the sandbox (M4)
     agent = registry.get(task.agent)
@@ -180,7 +181,7 @@ async def run_task(
             ),
             inbox=inbox,
             outbox=outbox,
-            notes=memory_notes(git, agent),
+            notes=[*(extra_notes or []), *memory_notes(git, agent)],
         )
         try:
             inp.files = await fetch_inbox(client, inp, inbox, max_files=settings.max_inbox_files)

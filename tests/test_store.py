@@ -85,3 +85,16 @@ def test_session_column(tmp_path: Path) -> None:
 
     assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 3
     store.close()
+
+
+def test_scheduled_run_is_claimed_by_its_key(tmp_path: Path) -> None:
+    store = Store(tmp_path / "db.sqlite")
+    key = "schedule:alpha:1:2026-12-26T09:58"
+    assert store.claim_request(
+        request_id=key, exec_id="e1", agent="alpha", chat_id=-1, thread_id=None, source="schedule"
+    )  # noqa: E501
+    assert not store.claim_request(
+        request_id=key, exec_id="e2", agent="alpha", chat_id=-1, thread_id=None, source="schedule"
+    )  # noqa: E501
+    assert store.get_run(key)["source"] == "schedule"
+    store.close()

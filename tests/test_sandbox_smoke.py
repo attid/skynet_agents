@@ -535,3 +535,78 @@ async def test_pi_writes_memory_in_the_sandbox_and_the_naves_pushes_it(
         assert st["last_commit"]["agent"] == "alpha" and st["ahead"] == 0 and st["alerts"] == []
     assert "факт из песа" in git(origin, "show", "main:agents/alpha/memory/note.md")
     assert git(origin, "log", "-1", "--format=%s") == f"memory(alpha): request {body['request_id']}"
+
+
+@pytest.mark.pi
+@run_async
+async def test_pi_sets_a_reminder_through_the_bridge_and_it_fires(
+    sandbox_settings: Settings, upstream: Any, fake: FakeSkynet, pi_runtime: tuple[Path, Path]
+) -> None:
+    """M5 end to end: the real pi calls set_schedule inside the bubble; the навес validates and
+    writes schedule.json; a tick turns the reminder into a run that answers in the chat."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    s = pi_settings(
+        sandbox_settings, pi_runtime, schedule_tick_s=3600
+    )  # the loop stays out of the way
+    fake.chats["alpha"] = [{"chat_id": -1001800264199, "title": "USDM"}]
+    app = create_app(
+        s,
+        http_client=httpx.AsyncClient(transport=fake.transport()),
+        upstream_transport=httpx.ASGITransport(app=upstream),
+    )
+    local_now = datetime.now(ZoneInfo("Europe/Podgorica")).strftime("%Y-%m-%dT%H:%M")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=upstream), base_url="http://mock"
+    ) as mc:
+        r = await mc.post(
+            "/mock/behavior",
+            json={
+                "model": "mock-a",
+                "script": [
+                    {
+                        "tool": "set_schedule",
+                        "args": {
+                            "jobs": [
+                                {
+                                    "at": local_now,
+                                    "chat_id": -1001800264199,
+                                    "task": "Напомни про отчёт",
+                                }
+                            ]
+                        },
+                    },
+                    {"text": "Поставил напоминание."},
+                ],
+            },  # noqa: E231
+        )
+        assert r.status_code == 200
+    async with running(app) as c:
+        body = _body()
+        assert (
+            await c.post("/v1/messages", json=body, headers={"Authorization": f"Bearer {TOKEN}"})
+        ).status_code == 202
+        for _ in range(600):
+            if app.state.store.runs_by_status().get("posted"):
+                break
+            await asyncio.sleep(0.1)
+        await settle(app)
+        assert fake.published[0]["text"] == "Поставил напоминание."
+        schedule = s.agents_dir / "alpha" / "schedule.json"
+        assert (
+            json.loads(schedule.read_text())["jobs"][0]["task"] == "Напомни про отчёт"
+        )  # on the host
+        for task in await app.state.scheduler.tick():  # the reminder is due now
+            await app.state.fire(task)
+        for _ in range(600):
+            if app.state.store.runs_by_status().get("posted") == 2:
+                break
+            await asyncio.sleep(0.1)
+        await settle(app)
+        reminder = fake.published[1]
+        assert "request_id" not in reminder and "Мок-ответ" in reminder["text"]
+        assert json.loads(schedule.read_text()) == {"jobs": []}  # one-shot: fired and removed
+        st = (await c.get("/stats")).json()
+        assert st["tools"]["calls"]["set_schedule"] == 1 and st["schedule"]["fired"] == 1
+        assert st["schedule"]["agents"]["alpha"]["problems"] == []

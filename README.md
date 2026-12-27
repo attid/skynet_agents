@@ -4,8 +4,9 @@ Harness («навес») для внешних агентов Skynet: один �
 с `AGENTS.md`, памятью и настройками, — отвечающих в чатах Telegram через API бота `skynet_bot`. Skynet остаётся
 тонким клиентом: принял сообщение → передал агенту → агент ответил через API. Контракт: `docs/contracts/skynet-agent-api.md`.
 
-Всё лежит в одном GitHub-репозитории вместе с кодом навеса и служит backup'ом: участник чата, получив доступ, видит,
-на чём агент основывает решения (`AGENTS.md`, файлы памяти), и может запустить его локально.
+Два репозитория (ADR 0009): код навеса — публичный `attid/skynet_agents` (из него собирается публичный образ);
+агенты — закрытый `attid/skynet_agents_agents` (`AGENTS.md`, память, расписания каждого агента). Участник чата,
+получив доступ к закрытому репозиторию, видит, на чём агент основывает решения, и может запустить его локально.
 
 ## Status
 
@@ -17,7 +18,7 @@ Harness («навес») для внешних агентов Skynet: один �
 - [x] **M2** пес: bwrap с двумя rw-монтированиями, LLM-прокси (ключ, fallback, usage, лимиты), egress-прокси, щуп, `just smoke-sandbox`, ADR 0002–0005 — `docs/plans/2026-12-26-m2.md`
 - [x] **M3** pi за интерфейсом (в песе), инструменты Skynet через мост навеса, сессии (TTL, сжатие), файлы вход/выход, история, `just smoke-pi`, ADR 0006–0007 — `docs/plans/2026-12-26-m3.md`
 - [x] **M4** память: `MEMORY.md` в каждом прогоне, синхронизация с GitHub через навес (выключена по умолчанию, разрешённые пути, deny-list секретов, конфликт — приоритет агента), ADR 0008 — `docs/plans/2026-12-26-m4.md`
-- [ ] **M5** расписание, «запустить локально», Docker, CI, runbook
+- [x] **M5** расписание (cron и разовые задания, агент меняет через `set_schedule`), «запустить локально» (`scripts/run_local.py`), Docker без привилегий + CI + runbook, ADR 0009 — `docs/plans/2026-12-26-m5.md`
 
 ## Layout
 
@@ -29,10 +30,11 @@ Harness («навес») для внешних агентов Skynet: один �
 | `docs/contracts/` | Контракт Skynet ↔ Harness (копия, только чтение) |
 | `docs/backlog.md`, `docs/plans/`, `docs/adr/` | Открытые вопросы, планы с критериями, решения |
 | `docs/runbooks/production.md` | Прод |
-| `skynet_agents/` | Код навеса: app, dispatcher, runner, harness, sandbox (bwrap), forwarder, proxy (LLM), egress, bridge (инструменты), pi, publish, git_sync, secrets_check, probe, agents, skynet, store, config; `skynet_tools.js` — расширение pi |
-| `agents/` | Файлы агентов: `agents/<agent_id>/` на каждого и шаблон `_template/` |
+| `skynet_agents/` | Код навеса: app, dispatcher, runner, harness, sandbox (bwrap), forwarder, proxy (LLM), egress, bridge (инструменты), pi, publish, git_sync, secrets_check, scheduler, probe, agents, skynet, store, config; `skynet_tools.js` — расширение pi |
+| `agents/` | Только `README.md` и шаблон `_template/`: реальные агенты — в закрытом репозитории `attid/skynet_agents_agents` |
+| `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml` | Публичный образ без агентов, контейнер без привилегий, CI (тесты на каждом push, образ — при изменении системных файлов) |
 | `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | Эмулятор Skynet по контракту и мок-роутер OpenAI: в тестах и отдельными процессами (`just mock`, `just mock-router`) |
-| `justfile` | Операционные команды (`just`, `just lint`, `just test`, `just smoke`, `just smoke-sandbox`, `just smoke-pi`) |
+| `justfile` | Операционные команды (`just`, `just lint`, `just test`, `just smoke`, `just smoke-sandbox`, `just smoke-pi`, `just bwrap-ok`, `just build`, `just local`) |
 | `.env.example` | Env template (имена — черновик до M1) |
 
 ## Quick start (dev)
@@ -46,6 +48,8 @@ just check                       # lint + 55 тестов на эмулятор�
 just smoke                       # сквозной: настоящий процесс навеса против процесса эмулятора
 just smoke-sandbox               # настоящий bwrap: щуп в песе -> прокси -> мок-роутер (нужен bwrap)
 just smoke-pi                    # настоящий pi в настоящем bwrap (нужны bwrap и pi: PI_PACKAGE_DIR)
+just bwrap-ok                    # пес на этой машине: bwrap-ok + версии python и pi
+just build                       # образ ghcr.io/attid/skynet_agents:dev (docker)
 just mock --agent vasya=-1001800264199 --log data/mock.jsonl   # эмулятор Skynet на :18082 для ручных запусков
 just run                         # навес на LISTEN_API; URL указать в записи агента в Skynet
 ```
@@ -64,5 +68,22 @@ Skynet присылает задачу на `POST /v1/messages` → навес �
 
 ## Запустить агента локально (для участника чата)
 
-Появится с M5: `git clone`, pi в `agents/<agent_id>/` — тот же `AGENTS.md` и та же память; расширение
-`skynet_agents/skynet_tools.js` без переменных навеса не регистрирует ни одного инструмента — ответ в терминал.
+Тот же `AGENTS.md` (контекст pi), та же `MEMORY.md` (в системном промпте), инструменты Skynet отсутствуют — ответ в
+терминал. Модель и провайдер — из вашей собственной конфигурации pi, поэтому ответ близкий, не идентичный: в навесе
+агент работает на pi 1.10.0 и модели из `LLM_MODELS` навеса.
+
+```bash
+git clone https://github.com/attid/skynet_agents.git && cd skynet_agents && uv sync --group dev
+git clone https://github.com/attid/skynet_agents_agents.git ../agents   # по приглашению владельца
+npm install -g @earendil-works/pi-coding-agent@1.10.0                      # или задайте PI_PACKAGE_DIR
+uv run python scripts/run_local.py <agent_id> --agents-dir ../agents "вопрос"   # один ответ
+uv run python scripts/run_local.py <agent_id> --agents-dir ../agents           # интерактивно
+```
+
+`--agents-dir` — каталог, в котором лежат папки агентов; в закрытом репозитории они в корне (на проде он
+примонтирован как `/agents` = `AGENTS_DIR`).
+
+## Прод
+
+`docs/runbooks/production.md`: контейнер рядом со Skynet (`docker-compose.yml`, без привилегий, `bwrap-ok`),
+`.env`, закрытый клон агентов в `/agents`, живая проба. Образ публикует CI при изменении системных файлов.

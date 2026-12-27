@@ -1,0 +1,16 @@
+.git
+.venv
+data
+.env
+agents
+docs
+tests
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+*.db
+*.db-wal
+*.db-shm
+.idea
+.vscode

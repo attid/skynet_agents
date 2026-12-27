@@ -24,6 +24,7 @@ from .harness import render_parts
 from .proxy import TokenMinter
 from .publish import Target, publish_file, publish_parts
 from .sandbox import SANDBOX_AGENT, SANDBOX_INBOX, SANDBOX_SESSION
+from .scheduler import ScheduleError, Scheduler
 from .skynet import (
     MAX_FILE_BYTES,
     ChatCache,
@@ -99,6 +100,10 @@ class GetFileIn(BaseModel):
     name: str | None = None
 
 
+class SetScheduleIn(BaseModel):
+    jobs: list[dict[str, Any]]  # the whole schedule, as schedule.json's "jobs"
+
+
 class EmptyIn(BaseModel):
     pass
 
@@ -123,6 +128,7 @@ class ToolBridge:
         store: Store,
         chats: ChatCache,
         settings: Settings,
+        scheduler: Scheduler | None = None,
     ) -> None:
         self.minter, self.client, self.store, self.chats, self.settings = (
             minter,
@@ -131,6 +137,7 @@ class ToolBridge:
             chats,
             settings,
         )
+        self.scheduler = scheduler  # the agent's schedule lives here (get_schedule / set_schedule)
         self._runs: dict[str, RunDirs] = {}
         self._sent: dict[str, dict[str, int]] = defaultdict(lambda: {"messages": 0, "files": 0})
         self.counters = Counters()
@@ -147,7 +154,9 @@ class ToolBridge:
         return s["messages"], s["files"]
 
     # -- helpers -----------------------------------------------------------------------
-    async def _context(self, request: Request, chat_id: int | None) -> dict[str, Any]:
+    async def _context(
+        self, request: Request, chat_id: int | None, *, need_chat: bool = True
+    ) -> dict[str, Any]:
         auth = request.headers.get("authorization", "")
         claims = self.minter.verify(auth[7:]) if auth.startswith("Bearer ") else None
         if not claims:
@@ -159,6 +168,8 @@ class ToolBridge:
             self.counters.denied += 1
             raise BridgeError(403, "unknown_run", "the run is not registered at the bridge")
         agent = str(claims["agent"])
+        if not need_chat:  # the schedule tools: any chat, the job names its own
+            return {"exec_id": exec_id, "run": run, "claims": claims, "target": None}
         token_chat = claims.get("chat_id")
         chat = token_chat if chat_id is None else chat_id
         if chat is None:
@@ -303,6 +314,25 @@ class ToolBridge:
                 "size": len(data),
                 "mime_type": mime,
             }
+
+        @app.post("/tools/get_schedule")
+        async def get_schedule(request: Request, body: EmptyIn) -> dict[str, Any]:
+            self.counters.calls["get_schedule"] += 1
+            ctx = await self._context(request, None, need_chat=False)
+            if self.scheduler is None:
+                raise BridgeError(404, "no_schedule", "schedules are not served by this навес")
+            return self.scheduler.describe(str(ctx["claims"]["agent"]))
+
+        @app.post("/tools/set_schedule")
+        async def set_schedule(request: Request, body: SetScheduleIn) -> dict[str, Any]:
+            self.counters.calls["set_schedule"] += 1
+            ctx = await self._context(request, None, need_chat=False)
+            if self.scheduler is None:
+                raise BridgeError(404, "no_schedule", "schedules are not served by this навес")
+            try:
+                return await self.scheduler.replace(str(ctx["claims"]["agent"]), body.jobs)
+            except ScheduleError as e:
+                raise BridgeError(400, "invalid_schedule", str(e)[:1500]) from e
 
         @app.post("/tools/list_chats")
         async def list_chats(request: Request, body: EmptyIn) -> dict[str, Any]:

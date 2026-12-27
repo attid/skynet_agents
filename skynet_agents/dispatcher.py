@@ -16,7 +16,7 @@ log = logging.getLogger("skynet_agents.dispatcher")
 
 @dataclass
 class RunTask:
-    request_id: str
+    request_id: str | None  # Skynet's id; None for a scheduled run
     agent: str
     chat_id: int
     thread_id: int | None
@@ -27,8 +27,14 @@ class RunTask:
     attachments: list[Any]
     media_group_id: str | None = None
     source: str = "webhook"  # webhook | schedule
+    claim_key: str | None = None  # scheduled runs: what the store knows the run by
     exec_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started: float = field(default_factory=time.time)
+
+    @property
+    def key(self) -> str:
+        """The store's id of the run: Skynet's request_id, the schedule key, or the exec id."""
+        return self.claim_key or self.request_id or f"run:{self.exec_id}"
 
 
 class Dispatcher:

@@ -138,15 +138,20 @@ class Settings:
     git_author_name: str = "skynet_agents"
     git_author_email: str = "skynet_agents@users.noreply.github.com"
     memory_max_lines: int = 150  # default; agents/<id>/config.json may override
+    # schedule (M5, spec §4.12): how often schedule.json files are re-read; after a downtime,
+    # occurrences this recent still run once, older ones are skipped
+    schedule_tick_s: int = 30
+    schedule_grace_s: int = 600
 
     @classmethod
-    def from_env(cls, env_file: Path | None = None) -> Settings:
+    def from_env(cls, env_file: Path | None = None, *, require_token: bool = True) -> Settings:
+        """`require_token=False`: the maintenance commands (bwrap-ok) work without a token."""
         load_dotenv(env_file or ROOT / ".env")
         token = os.environ.get("AGENTS_AUTH_TOKEN", "").strip()
-        if not token:
+        if not token and require_token:
             raise RuntimeError("AGENTS_AUTH_TOKEN is missing (.env): no intake, no publishing")
         runtime = os.environ.get("SANDBOX_RUNTIME_PATHS", "").strip()
-        pi_dir = _pi_dir(os.environ.get("PI_PACKAGE_DIR", ""))
+        pi_dir = _pi_dir(os.environ.get("PI_PACKAGE_DIR", "")) or discover_pi_package_dir()
         node = shutil.which("node")
         paths = tuple(Path(p) for p in runtime.split(":") if p) or default_runtime_paths(
             pi_dir, Path(node).resolve() if node else None
@@ -205,6 +210,8 @@ class Settings:
             git_author_email=os.environ.get("GIT_AUTHOR_EMAIL", "").strip()
             or "skynet_agents@users.noreply.github.com",
             memory_max_lines=_int("MEMORY_MAX_LINES", 150),
+            schedule_tick_s=_int("SCHEDULE_TICK_S", 30),
+            schedule_grace_s=_int("SCHEDULE_GRACE_S", 600),
         )
 
     @property
@@ -232,9 +239,9 @@ class Settings:
         )
         if not cli.is_file():
             raise RuntimeError(f"pi cli not found: {cli} (PI_CLI)")
-        if package not in self.sandbox_runtime_paths:
+        if not any(package == p or p in package.parents for p in self.sandbox_runtime_paths):
             raise RuntimeError(
-                f"PI_PACKAGE_DIR {package} is not in SANDBOX_RUNTIME_PATHS: pi cannot load"
+                f"PI_PACKAGE_DIR {package} is not under SANDBOX_RUNTIME_PATHS: pi cannot load"
             )
         return Path(node).resolve(), cli.resolve()
 

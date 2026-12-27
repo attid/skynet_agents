@@ -143,6 +143,62 @@ export default function (pi) {
     },
   });
 
+  const SCHEDULE_DOC =
+    "A job is {cron | at, chat_id, task, thread_id?, tz?}: chat_id is a chat this agent is in " +
+    "(required), task is the instruction for the run, tz is an IANA zone (default: the agent's own). " +
+    "cron has five space-separated fields — minute hour day-of-month month day-of-week — in that zone: " +
+    "minute 0-59, hour 0-23, day-of-month 1-31, month 1-12 or JAN-DEC, day-of-week 0-7 (0 and 7 are " +
+    "Sunday) or MON-SUN. Each field is *, a number, a-b, a-b/n, */n or a comma list. Examples: " +
+    "'0 9 * * 1-5' weekdays at 09:00; '*/15 * * * *' every 15 minutes; '0 6 1 * *' first day of a " +
+    "month at 06:00. For a single reminder use at instead of cron: 'YYYY-MM-DDTHH:MM' in the job's " +
+    "zone; it is removed after it runs.";
+
+  pi.registerTool({
+    name: "get_schedule",
+    label: "Get schedule",
+    description:
+      "The agent's current schedule: every job with its next run time (UTC). " + SCHEDULE_DOC,
+    parameters: { type: "object", properties: {} },
+    async execute(_toolCallId, params) {
+      return call("get_schedule", params);
+    },
+  });
+
+  pi.registerTool({
+    name: "set_schedule",
+    label: "Set schedule",
+    description:
+      "Replace the whole schedule. Call get_schedule first and send back every job that should " +
+      "stay plus the new ones; nothing is written unless every job validates, and the answer says " +
+      "which job is wrong and why. " +
+      SCHEDULE_DOC,
+    parameters: {
+      type: "object",
+      properties: {
+        jobs: {
+          type: "array",
+          description: "The complete list of jobs",
+          items: {
+            type: "object",
+            properties: {
+              cron: { type: "string", description: "Five-field cron expression (or use at)" },
+              at: { type: "string", description: "One-shot local time YYYY-MM-DDTHH:MM (or use cron)" },
+              chat_id: CHAT_ID,
+              thread_id: { type: "integer", description: "Forum topic (optional)" },
+              tz: { type: "string", description: "IANA time zone of the job (default: the agent's)" },
+              task: { type: "string", description: "What to do when it fires" },
+            },
+            required: ["chat_id", "task"],
+          },
+        },
+      },
+      required: ["jobs"],
+    },
+    async execute(_toolCallId, params) {
+      return call("set_schedule", params);
+    },
+  });
+
   pi.registerTool({
     name: "list_chats",
     label: "List chats",

@@ -34,6 +34,7 @@ from .pi import PiHarness
 from .probe import ProbeHarness
 from .proxy import TokenMinter, create_proxy_app, make_upstream_client
 from .runner import run_task
+from .scheduler import Scheduler
 from .skynet import ChatCache, SkynetClient
 from .store import Store
 
@@ -251,10 +252,13 @@ def create_app(
         ):  # internet for the sandbox, internal denied
             egress = EgressProxy(uds_net)
             await egress.serve()
+        scheduler = Scheduler(
+            registry, chats, grace_s=settings.schedule_grace_s, tick_s=settings.schedule_tick_s
+        )
         if settings.harness == "pi":  # the tools bridge (ADR 0006) on its own socket
             if uds is None:
                 raise RuntimeError("the pi harness needs PROXY_UDS")
-            bridge = ToolBridge(minter, client, store, chats, settings)
+            bridge = ToolBridge(minter, client, store, chats, settings, scheduler)
             bridge_task, bridge_server = await _serve_proxy(bridge.app(), settings.tools_uds)
             log.info("tools bridge on %s", settings.tools_uds)
         run_harness = harness or build_harness(
@@ -290,15 +294,33 @@ def create_app(
                 harness=run_harness,
                 chats=chats,
                 git=git,
+                extra_notes=scheduler.notes_for(task.agent),
             )
 
+        async def fire(task: RunTask) -> None:
+            """A due schedule job becomes a run like any other, once per occurrence."""
+            if store.claim_request(
+                request_id=task.key,
+                exec_id=task.exec_id,
+                agent=task.agent,
+                chat_id=task.chat_id,
+                thread_id=task.thread_id,
+                source="schedule",
+                started=task.started,
+            ):
+                log.info("schedule: agent=%s fires %s", task.agent, task.key)
+                dispatcher.enqueue(task)
+
         dispatcher = Dispatcher(run_once, max_concurrent=settings.max_concurrent_runs)
+        app.state.fire = fire
+        schedule_task = asyncio.create_task(scheduler.run_forever(fire), name="schedule")
         app.state.dispatcher = dispatcher
         app.state.client = client
         app.state.egress = egress
         app.state.harness = run_harness
         app.state.bridge = bridge
         app.state.git = git
+        app.state.scheduler = scheduler
         try:
             yield
         finally:
@@ -306,6 +328,7 @@ def create_app(
             for t in left:  # accepted but never started: say so, do not leave them "running"
                 store.finish_run(t.exec_id, status="dropped", error="shutdown before start")
             daily_task.cancel()
+            schedule_task.cancel()
             if bridge_server is not None:
                 bridge_server.should_exit = True
                 await bridge_task
@@ -383,6 +406,7 @@ def create_app(
         egress: EgressProxy | None = getattr(request.app.state, "egress", None)
         bridge: ToolBridge | None = getattr(request.app.state, "bridge", None)
         git: GitSync | None = getattr(request.app.state, "git", None)
+        scheduler: Scheduler | None = getattr(request.app.state, "scheduler", None)
         return {
             "agents": sorted(a.agent_id for a in registry.all()),
             "runs": store.runs_by_status(),
@@ -395,6 +419,7 @@ def create_app(
             "egress": egress.counters.as_dict() if egress else None,
             "tools": bridge.counters.as_dict() if bridge else None,
             "git": await git.status() if git else None,
+            "schedule": scheduler.status() if scheduler else None,
         }
 
     return app

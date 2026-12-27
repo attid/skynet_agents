@@ -4,6 +4,7 @@ chats pass through to Skynet; what each run sent is counted for the reply decisi
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ import pytest
 from skynet_agents.bridge import ToolBridge
 from skynet_agents.config import Settings
 from skynet_agents.proxy import TokenMinter
+from skynet_agents.scheduler import Scheduler
 from skynet_agents.skynet import ChatCache, SkynetClient
 from skynet_agents.store import Store
 
@@ -216,3 +218,81 @@ def test_release_forgets_the_run(w: Wired) -> None:
     w.bridge.release("e1")
     assert w.bridge.sent_for("e1") == (0, 0)
     asyncio.run(w.close())
+
+
+# -- M5: the agent's schedule through the bridge ------------------------------------------
+
+
+def with_scheduler(w: Wired) -> Scheduler:
+    from skynet_agents.agents import AgentRegistry
+
+    registry = AgentRegistry(w.settings.agents_dir)
+    registry.load()
+    w.bridge.scheduler = Scheduler(registry, w.chats, grace_s=600, tick_s=30)
+    return w.bridge.scheduler
+
+
+@run_async
+async def test_get_and_set_schedule(w: Wired) -> None:
+    sched = with_scheduler(w)
+    r = await w.c.post("/tools/get_schedule", json={}, headers=w.token())
+    assert r.status_code == 200 and r.json() == {
+        "ok": True,
+        "tz": "Europe/Podgorica",
+        "jobs": [],
+        "problems": [],
+    }
+    jobs = [
+        {"cron": "0 9 * * 1-5", "chat_id": CHAT, "task": "утренняя сводка"},
+        {"at": "2030-01-01T10:00", "chat_id": OTHER, "task": "разовое", "tz": "UTC"},
+    ]
+    r = await w.c.post("/tools/set_schedule", json={"jobs": jobs}, headers=w.token())
+    body = r.json()
+    assert (
+        r.status_code == 200
+        and body["ok"]
+        and [j["task"] for j in body["jobs"]] == ["утренняя сводка", "разовое"]
+    )
+    assert body["jobs"][0]["cron"] == "0 9 * * 1-5" and body["jobs"][1]["at"] == "2030-01-01T10:00"
+    assert body["jobs"][1]["tz"] == "UTC" and body["jobs"][0]["next_utc"].startswith("20")
+    path = w.settings.agents_dir / "alpha" / "schedule.json"
+    assert json.loads(path.read_text())["jobs"] == jobs
+    r = await w.c.post("/tools/get_schedule", json={}, headers=w.token())
+    assert [j["index"] for j in r.json()["jobs"]] == [1, 2]
+    # a wrong job: nothing written, and the model learns what exactly is wrong
+    r = await w.c.post(
+        "/tools/set_schedule",
+        json={
+            "jobs": [
+                {"cron": "каждый день", "chat_id": CHAT, "task": "x"},
+                {"at": "2030-01-01T10:00", "chat_id": -42, "task": "y"},
+            ]
+        },  # noqa: E231
+        headers=w.token(),
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_schedule"
+    assert "job 1: cron" in r.json()["error"]["message"]
+    assert json.loads(path.read_text())["jobs"] == jobs
+    r = await w.c.post(
+        "/tools/set_schedule",
+        json={"jobs": [{"at": "2030-01-01T10:00", "chat_id": -42, "task": "y"}]},
+        headers=w.token(),
+    )
+    assert r.status_code == 400 and "not allowed in job(s) 1" in r.json()["error"]["message"]
+    r = await w.c.post("/tools/set_schedule", json={"jobs": []}, headers=w.token())
+    assert r.status_code == 200 and json.loads(path.read_text()) == {"jobs": []}
+    assert sched.notes_for("alpha") == []
+    await w.close()
+
+
+@run_async
+async def test_schedule_tools_need_a_valid_token_and_a_known_run(w: Wired) -> None:
+    with_scheduler(w)
+    assert (await w.c.post("/tools/get_schedule", json={})).status_code == 401
+    other = w.minter.mint(agent="alpha", user="1", exec_id="zz", ttl=60)
+    r = await w.c.post(
+        "/tools/set_schedule", json={"jobs": []}, headers={"Authorization": f"Bearer {other}"}
+    )
+    assert r.status_code == 403 and r.json()["error"]["code"] == "unknown_run"
+    assert not (w.settings.agents_dir / "alpha" / "schedule.json").exists()
+    await w.close()

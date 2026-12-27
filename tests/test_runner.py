@@ -63,13 +63,13 @@ async def run(
 ) -> tuple[str, Store]:
     task = task or make_task()
     store = Store(settings.data_dir / "db.sqlite")
-    store.claim_request(  # what intake does before the run
-        request_id=task.request_id,
+    store.claim_request(  # what intake (or the scheduler) does before the run
+        request_id=task.key,
         exec_id=task.exec_id,
         agent=task.agent,
         chat_id=task.chat_id,
         thread_id=task.thread_id,
-        source="webhook",
+        source=task.source,
         started=task.started,
     )
     registry = AgentRegistry(settings.agents_dir, default_error_reply=settings.error_reply)
@@ -448,7 +448,8 @@ async def test_git_runs_around_the_run_and_the_memory_notice(settings, fake) -> 
     ]
     task_md = (settings.data_dir / "runs" / task.exec_id / "task.md").read_text()
     assert (
-        "## Состояние памяти и синхронизации" in task_md and "160 строк при лимите 150" in task_md
+        "## Состояние памяти, расписания и синхронизации" in task_md
+        and "160 строк при лимите 150" in task_md
     )
     g2 = RecordingGit()
     task2 = make_task()
@@ -524,3 +525,23 @@ async def test_registry_reload_sees_the_agents_edit_and_survives_a_broken_config
     finally:
         await http.aclose()
     assert status == "error" and fake.published[-1]["text"] == "Альфа: новый ответ из песа."
+
+
+@run_async
+async def test_a_scheduled_task_is_published_without_request_id(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    task = make_task(
+        request_id=None,
+        reply_to_message_id=None,
+        text="Разовое задание",
+        context={},
+        author={"user_id": None, "full_name": "расписание"},
+        source="schedule",  # noqa: E231
+        claim_key="schedule:alpha:1:2026-12-26T09:58",
+    )
+    status, store = await run(settings, fake, task=task, harness=None)
+    assert status == "posted"
+    body = fake.published[0]
+    assert "request_id" not in body and "reply_to_message_id" not in body
+    assert store.get_run("schedule:alpha:1:2026-12-26T09:58")["source"] == "schedule"
+    task_md = (settings.data_dir / "runs" / task.exec_id / "task.md").read_text()
+    assert "Источник: расписание агента" in task_md and "## Текст задания" in task_md

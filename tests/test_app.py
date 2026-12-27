@@ -252,3 +252,49 @@ async def test_pi_harness_without_pi_is_refused_at_startup(
     with pytest.raises(RuntimeError, match="pi harness needs node"):
         async with running(app):
             pass
+
+
+# -- M5: the schedule runs through the app ------------------------------------------------
+
+
+@run_async
+async def test_a_scheduled_job_runs_and_publishes(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from skynet_agents.scheduler import ScheduleFile
+
+    alpha = settings.agents_dir / "alpha"
+    local_now = datetime.now(ZoneInfo("Europe/Podgorica")).strftime("%Y-%m-%dT%H:%M")
+    ScheduleFile(alpha / "schedule.json", "Europe/Podgorica").write(
+        [{"at": local_now, "chat_id": -1001800264199, "task": "Разовое задание из расписания"}]
+    )
+    app = create_app(settings, http_client=_http(fake))
+    async with running(app) as c:
+        assert (await c.post("/v1/messages", json=task_body(), headers=AUTH)).status_code == 202
+        await settle(app)
+        for task in await app.state.scheduler.tick():  # what the loop does every 30 s
+            await app.state.fire(task)
+        await settle(app)
+        by_chat = {("chat" if "request_id" in m else "sched"): m for m in fake.published}
+        assert set(by_chat) == {"chat", "sched"}  # the loop may fire before or after the chat task
+        assert by_chat["chat"]["request_id"] == task_body()["request_id"]
+        sched_msg = by_chat["sched"]
+        assert "reply_to_message_id" not in sched_msg
+        assert sched_msg["chat_id"] == -1001800264199 and "<b>Альфа</b>" in sched_msg["text"]
+        app.state.store.recent_errors()
+        sched = [
+            r
+            for r in app.state.store._db.execute(
+                "SELECT request_id, source FROM runs WHERE source='schedule'"
+            )
+        ]  # noqa: E501
+        assert len(list(sched)) == 1
+        texts = [p.read_text() for p in (settings.data_dir / "runs").glob("*/task.md")]
+        assert any(
+            "Источник: расписание агента (задание 1" in t and "Разовое задание" in t for t in texts
+        )
+        assert json.loads((alpha / "schedule.json").read_text()) == {"jobs": []}  # one-shot removed
+        st = (await c.get("/stats")).json()["schedule"]
+        assert st["fired"] == 1 and st["agents"]["alpha"]["jobs"] == 0
+        assert (await app.state.scheduler.tick()) == []  # never twice

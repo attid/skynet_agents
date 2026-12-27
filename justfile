@@ -57,8 +57,17 @@ smoke-pi:
 mock-router *args:
     uv run python scripts/mock_upstream.py {{args}}
 
-# --- planned (appear with their milestone; see docs/spec.md §5) ---
-# build:  docker image — M5
+# Deployment check: the bubble as the навес builds it, with python, node and pi inside (exit 0 = bwrap-ok)
+bwrap-ok:
+    uv run python -m skynet_agents bwrap-ok
+
+# Build the runtime image locally (the same Dockerfile CI publishes to ghcr.io)
+build *args:
+    docker build {{args}} -t ghcr.io/attid/skynet_agents:dev .
+
+# An agent locally, without the навес: same AGENTS.md and memory, your own pi model (docs/spec.md §4.15)
+local *args:
+    uv run python scripts/run_local.py {{args}}
 
 # --- cleanup ---
 

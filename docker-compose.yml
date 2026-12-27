@@ -1,0 +1,36 @@
+services:
+  skynet_agents:
+    image: ghcr.io/attid/skynet_agents:latest
+    container_name: skynet_agents
+    restart: unless-stopped
+    env_file: .env                # AGENTS_AUTH_TOKEN (shared with Skynet), SKYNET_API_URL, LLM_*, GIT_*, GITHUB_TOKEN
+    environment:
+      LISTEN_API: 0.0.0.0:8090   # inside the container; Skynet calls it as http://skynet_agents:8090
+      PROXY_UDS: /run/skynet_agents/proxy.sock
+      AGENTS_DIR: /agents        # the agents' private repository, cloned on this host (runbook §2)
+    volumes:
+      - ./data:/data             # SQLite, runs/, sessions/
+      - ./agents:/agents         # the private clone: AGENTS.md, MEMORY.md, memory/, schedule.json ...
+    ports:
+      - "127.0.0.1:8090:8090"    # /health and /stats, host-local only
+    # Skynet must reach the навес: join the network of Skynet's compose stack. Uncomment and adapt
+    # the name (docker network ls) — SKYNET_API_URL=http://skynet_bot:8082 resolves only inside it.
+    # networks:
+    #   - skynet
+    security_opt:
+      # The minimal set that lets bubblewrap create its user/mount/pid/net namespaces inside the
+      # container (as verified for pavuuk on Pop!_OS/Ubuntu 24.04 + Docker 29): unconfined seccomp
+      # and AppArmor, and unmasked /proc + /sys (a masked /proc cannot be re-mounted in a user namespace).
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+    # No --privileged, no extra capabilities, uid 1000. Host prerequisite: unprivileged user
+    # namespaces allowed. Verify after `docker compose up`:
+    #   docker compose run --rm skynet_agents bwrap-ok
+    cpus: "2"
+    mem_limit: 4g
+
+# networks:
+#   skynet:
+#     external: true
+#     name: skynet_bot_default
