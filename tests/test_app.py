@@ -230,6 +230,36 @@ class _Boom:
 
 
 @run_async
+async def test_stats_show_the_ingress_addresses(settings, fake, tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import socket
+
+    import skynet_agents.egress as eg
+
+    async def lookup(host: str, port: int | None) -> list[tuple[int, int, int, str, tuple]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.1.9", port or 0))]
+
+    monkeypatch.setattr(eg, "lookup", lookup)
+    s = dataclasses.replace(
+        settings,
+        harness="probe",
+        proxy_uds=str(tmp_path / "p.sock"),
+        llm_base_url="http://u/v1",
+        llm_api_key="k",
+        llm_models=("m",),
+        egress_ingress_host="traefik_traefik",  # noqa: E231
+    )
+    app = create_app(s, http_client=_http(fake))
+    async with running(app) as c:
+        ingress = (await c.get("/stats")).json()["egress"]["ingress"]
+        assert ingress == {
+            "host": "traefik_traefik",
+            "addresses": ["10.0.1.9"],
+            "state": "ok",
+            "age_s": ingress["age_s"],
+        }
+
+
+@run_async
 async def test_pi_harness_without_pi_is_refused_at_startup(
     settings,
     fake,

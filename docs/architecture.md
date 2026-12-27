@@ -38,7 +38,7 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 | **sandbox** | `skynet_agents/sandbox.py` | `bwrap`: rw ровно `/agent` ← `agents/<agent_id>/`, `/session` ← `runs/<exec>/` и (для pi) `/sessions`; остальное read-only (`/usr`, часть `/etc`, runtime-пути: Python, Node, пакет pi); `--unshare-net/pid/ipc/uts`, `--cap-drop ALL`, `--clearenv`; UDS прокси, egress и моста — `ro-bind`; scoped-токен — memfd `--args`; `ulimit -t/-f/-u/-n`; tmpfs; `cwd` задаёт харнесс. Нет `bwrap` — `SandboxError` (ADR 0005) |
 | **forwarder** | `skynet_agents/forwarder.py` | мосты внутри песа (stdlib): `:18777` → `/session/llm_proxy.sock`, `:18778` → `/session/egress_net.sock` (квота), `:18779` → `/session/skynet_tools.sock`; ready-файл после bind всех портов |
 | **proxy** | `skynet_agents/proxy.py` | LLM-прокси на UDS — единственный держатель `LLM_API_KEY` (ADR 0002): scoped-токен `{agent, user, exec, exp, + claims моста}`, fallback по `LLM_MODELS` до первого байта, SSE-транзит, `usage`, окна USD по автору и бюджет прогона (ADR 0004) |
-| **egress** | `skynet_agents/egress.py` | forward-proxy на UDS (ADR 0003): CONNECT и absolute-form, все адреса после DNS `is_global`, подключение к проверенному IP, счётчики в `/stats` |
+| **egress** | `skynet_agents/egress.py` | forward-proxy на UDS (ADR 0003): CONNECT и absolute-form, все адреса после DNS `is_global`, подключение к проверенному IP, счётчики в `/stats`. Исключение `EGRESS_INGRESS_HOST`: адреса ingress (VIP Traefik) разрешены, хотя приватные — кэш, обновление раз в 60 с и после сбоя, видно в `/stats.egress.ingress`; loopback/link-local/CGNAT запрещены всегда |
 | **probe** | `skynet_agents/probe.py` + `scripts/sandbox_probe.py` | `ProbeHarness`: щуп в песе без LLM — изоляция, монтирования, оба прокси, ресурсы; отчёт JSON как ответ (`just smoke-sandbox`) |
 | **agents** | `skynet_agents/agents.py` | реестр из `agents/*/config.json` (`agent_id` = имя папки; `_template` и папки без конфига пропускаются): имя, пояс, `error_reply`, `memory_max_lines`; `refresh()` перед каждым прогоном — правка агентом своего `config.json` действует без перезапуска, сломанный файл держит предыдущий хороший конфиг |
 | **scheduler** | `skynet_agents/scheduler.py` | расписание агентов (spec §4.12): `schedule.json` перечитывается на каждом тике (`SCHEDULE_TICK_S`); cron (5 полей, встроенный разбор) и разовые `at`; `chat_id` задания проверяется по чатам агента; после простоя — одно срабатывание в пределах `SCHEDULE_GRACE_S`; прогон — `RunTask(source="schedule")` с ключом `schedule:<agent>:<i>:<время>`, публикуется с `request_id: null`; испорченный файл — алерт в `/stats.schedule` и замечание в следующей задаче; `replace()` — запись через мост после проверки |
@@ -84,7 +84,9 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 `GIT_CONFIG_GLOBAL=/dev/null`, `PI_OFFLINE=1`, `SKYNET_AGENTS_TOOLS_URL`; scoped-токен `SKYNET_AGENTS_PROXY_KEY`
 через memfd. Нет: токена Skynet, ключа LLM, ключа GitHub, папок других агентов, `$HOME` владельца, `.pi/`
 папки агента как исполняемой конфигурации (`--no-approve`). Ресурсы: `ulimit -t` = `RUN_TIMEOUT`, `-f` =
-`MAX_FILE_MB`, `-u` = `MAX_PROCS`; квота egress `EGRESS_QUOTA_MB` на прогон.
+`MAX_FILE_MB`, `-u` = `MAX_PROCS`; квота egress `EGRESS_QUOTA_MB` на прогон. Сайты владельца — через адреса ingress (`EGRESS_INGRESS_HOST`, дополнение
+к ADR 0003): алиасы Traefik резолвятся в VIP сервиса, и он разрешён; `skynet_bot:8082`, Tailscale и прочие
+приватные адреса — по-прежнему запрещены.
 
 ## 4. Мост инструментов (ADR 0006) — внутренний контракт
 

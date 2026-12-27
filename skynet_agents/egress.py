@@ -8,6 +8,14 @@ Policy (AI_FIRST.md §1): every resolved address of the target must be globally 
 metadata included), CGNAT 100.64.0.0/10 (Tailscale), Docker 172.16.0.0/12, benchmarking,
 multicast, reserved, and the IPv6 ULA/link-local ranges. The connection is made to the vetted IP,
 never to the hostname, so DNS rebinding cannot slip past. Bytes are counted for /stats.
+
+One exception (ADR 0003, amendment of 2026-12-27): `EGRESS_INGRESS_HOST` names the ingress the
+навес itself sits behind (Traefik as a Docker service: its VIP is answered for every site alias).
+The addresses that name resolves to are "ingress addresses": a target may resolve to them even
+though they are private — the agent can open the owner's sites directly instead of reading them
+through a third party. Loopback, link-local and CGNAT stay denied even if they land in the set.
+The set is cached, refreshed periodically and after a failed connection, and the connection still
+goes to the vetted IP, never to the name. Empty setting: the policy exactly as before.
 """
 
 from __future__ import annotations
@@ -17,6 +25,7 @@ import ipaddress
 import logging
 import socket
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +34,9 @@ log = logging.getLogger("skynet_agents.egress")
 
 IDLE_TIMEOUT = 300.0
 HEADER_LIMIT = 32 * 1024
+INGRESS_REFRESH_S = 60.0
+CGNAT = ipaddress.ip_network("100.64.0.0/10")
+IP = ipaddress.IPv4Address | ipaddress.IPv6Address
 DENY_BODY = "skynet_agents egress: {host} is not allowed (private, loopback or internal address)\n"
 
 
@@ -34,15 +46,28 @@ class Denied(ValueError):
         self.host = host
 
 
-def _allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def _allowed(ip: IP) -> bool:
     """Globally routable unicast only (is_global alone lets multicast through)."""
     return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
 
 
-def vet_addresses(host: str, ips: list[str]) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """Return the vetted addresses, or raise Denied if any of them is not globally routable."""
+def _never(ip: IP) -> bool:
+    """Loopback, link-local (metadata included) and CGNAT: denied even as ingress addresses."""
+    return ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in CGNAT)
+
+
+def _permitted(ip: IP, ingress: Collection[IP] | None) -> bool:
+    if _never(ip):
+        return False
+    return _allowed(ip) or (ingress is not None and ip in ingress)
+
+
+def vet_addresses(host: str, ips: list[str], ingress: Collection[IP] | None = None) -> list[IP]:
+    """Return the vetted addresses, or raise Denied if any of them is not allowed: globally
+    routable, or one of the ingress addresses. Every address must pass — a name that resolves
+    to one public and one internal address is still denied."""
     parsed = [ipaddress.ip_address(ip) for ip in ips]
-    bad = [ip for ip in parsed if not _allowed(ip)]
+    bad = [ip for ip in parsed if not _permitted(ip, ingress)]
     if bad:
         raise Denied(host, f"{host} resolves to non-global {bad[0]}")
     if not parsed:
@@ -50,18 +75,82 @@ def vet_addresses(host: str, ips: list[str]) -> list[ipaddress.IPv4Address | ipa
     return parsed
 
 
-async def resolve(host: str, port: int) -> list[tuple[int, str, int]]:
+async def lookup(host: str, port: int | None) -> list[tuple[int, str, int]]:
+    """The resolver (all A/AAAA of the name); raises OSError/TimeoutError when it fails."""
+    loop = asyncio.get_running_loop()
+    return await asyncio.wait_for(  # type: ignore[return-value]
+        loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), 15
+    )
+
+
+async def resolve(
+    host: str, port: int, ingress: Collection[IP] | None = None
+) -> list[tuple[int, str, int]]:
     """All (family, ip, port) for the host; raises Denied when vetting fails."""
     try:
-        loop = asyncio.get_running_loop()
-        infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), 15)
+        infos = await lookup(host, port)
     except (OSError, TimeoutError) as e:
         raise Denied(host, f"{host}: DNS lookup failed ({e})") from e
     found: list[tuple[int, str, int]] = []
     for fam, _, _, _, sockaddr in infos:
         found.append((fam, sockaddr[0], sockaddr[1]))
-    vet_addresses(host, [ip for _, ip, _ in found])
+    vet_addresses(host, [ip for _, ip, _ in found], ingress)
     return found
+
+
+class IngressAddresses:
+    """What `EGRESS_INGRESS_HOST` resolves to, kept warm: refreshed every `refresh_s`, on demand
+    after a failed connection, and reported in /stats. An unresolvable name is an empty set (the
+    sites are simply denied again) with one warning per state change, not one per refresh."""
+
+    def __init__(self, host: str, *, refresh_s: float = INGRESS_REFRESH_S) -> None:
+        self.host = host
+        self.refresh_s = refresh_s
+        self.addresses: frozenset[IP] = frozenset()
+        self.state = "pending"  # pending | ok | empty | error
+        self.resolved_at = 0.0
+        self.ready = asyncio.Event()
+        self._lock = asyncio.Lock()
+
+    def __contains__(self, ip: IP) -> bool:
+        return ip in self.addresses
+
+    def covers(self, found: list[tuple[int, str, int]]) -> bool:
+        return any(ipaddress.ip_address(ip) in self.addresses for _, ip, _ in found)
+
+    async def refresh(self, *, force: bool = False) -> None:
+        async with self._lock:
+            if not force and self.ready.is_set():
+                if time.monotonic() - self.resolved_at < self.refresh_s:
+                    return
+            try:
+                infos = await lookup(self.host, None)
+                addresses = frozenset(ipaddress.ip_address(sockaddr[0]) for *_, sockaddr in infos)
+                error: Exception | None = None
+            except (OSError, TimeoutError, ValueError) as e:
+                addresses, error = frozenset(), e
+            state = "ok" if addresses else ("error" if error else "empty")
+            if state != self.state:
+                if state == "ok":
+                    log.info("egress: ingress %s = %s", self.host, ", ".join(map(str, addresses)))
+                else:
+                    log.warning(
+                        "egress: ingress %s has no addresses (%s): the sites behind it are denied "
+                        "until it resolves again",
+                        self.host,
+                        error or "no records",
+                    )
+            self.addresses, self.state = addresses, state
+            self.resolved_at = time.monotonic()
+            self.ready.set()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "host": self.host,
+            "addresses": sorted(map(str, self.addresses)),
+            "state": self.state,
+            "age_s": int(time.monotonic() - self.resolved_at) if self.resolved_at else None,
+        }
 
 
 @dataclass
@@ -72,6 +161,7 @@ class EgressCounters:
     bytes_in: int = 0  # sandbox -> internet
     bytes_out: int = 0  # internet -> sandbox
     recent: list[dict[str, Any]] = field(default_factory=list)
+    ingress: dict[str, Any] | None = None  # the EGRESS_INGRESS_HOST addresses, for /stats
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +171,7 @@ class EgressCounters:
             "bytes_in": self.bytes_in,
             "bytes_out": self.bytes_out,
             "recent": self.recent[-30:],
+            "ingress": self.ingress,
         }
 
     def note(self, **entry: Any) -> None:
@@ -89,20 +180,46 @@ class EgressCounters:
 
 
 class EgressProxy:
-    def __init__(self, uds: Path) -> None:
+    def __init__(self, uds: Path, *, ingress_host: str | None = None) -> None:
         self.uds = Path(uds)
         self.counters = EgressCounters()
         self._server: asyncio.AbstractServer | None = None
+        self.ingress = IngressAddresses(ingress_host) if ingress_host else None
+        self._ingress_task: asyncio.Task[None] | None = None
 
     async def serve(self) -> None:
         self.uds.parent.mkdir(parents=True, exist_ok=True)
         if self.uds.exists():
             self.uds.unlink()
+        if self.ingress is not None:  # the first resolution before the first connection
+            await self.ingress.refresh(force=True)
+            self.counters.ingress = self.ingress.as_dict()
+            self._ingress_task = asyncio.create_task(self._keep_ingress(), name="egress-ingress")
         self._server = await asyncio.start_unix_server(self._handle, path=str(self.uds))
         self.uds.chmod(0o660)
-        log.info("egress proxy on %s (internet only, internal ranges denied)", self.uds)
+        where = f" + ingress {self.ingress.host}" if self.ingress else ""
+        log.info("egress proxy on %s (internet only, internal ranges denied%s)", self.uds, where)
+
+    async def _keep_ingress(self) -> None:
+        """The set behind the ingress name follows it (a redeployed Traefik gets a new VIP)."""
+        assert self.ingress is not None
+        while True:
+            await asyncio.sleep(self.ingress.refresh_s)
+            try:
+                await self.ingress.refresh(force=True)
+                self.counters.ingress = self.ingress.as_dict()
+            except Exception:  # noqa: BLE001 — the set just ages; never let the loop die
+                log.exception("egress: ingress refresh failed")
+
+    async def _renew_ingress(self) -> None:
+        assert self.ingress is not None
+        await self.ingress.refresh(force=True)
+        self.counters.ingress = self.ingress.as_dict()
 
     async def stop(self) -> None:
+        if self._ingress_task is not None:
+            self._ingress_task.cancel()
+            self._ingress_task = None
         if self._server is not None:
             self._server.close()
             try:
@@ -146,20 +263,53 @@ class EgressProxy:
             except Exception:  # noqa: BLE001
                 pass
 
+    async def _dial(
+        self, found: list[tuple[int, str, int]]
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        last: Exception | None = None
+        for fam, ip, p in found[:3]:
+            try:
+                return await self._connect(ip, p, fam)
+            except (OSError, TimeoutError) as e:
+                last = e
+        raise (
+            ConnectionError(f"{found[0][1]}:{found[0][2]} unreachable ({last})")
+            if found
+            else ConnectionError("no addresses")
+        )
+
+    async def _connect(self, ip: str, port: int, family: int) -> tuple[Any, Any]:
+        """One outbound connection: to the vetted IP, never to the name."""
+        return await asyncio.wait_for(
+            asyncio.open_connection(ip, port, family=family, server_hostname=None), 20
+        )
+
     async def _open(
         self, host: str, port: int
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Connect to a vetted address of `host` (never to the hostname itself)."""
-        found = await resolve(host, port)
-        last: Exception | None = None
-        for fam, ip, p in found[:3]:
-            try:
-                return await asyncio.wait_for(
-                    asyncio.open_connection(ip, p, family=fam, server_hostname=None), 20
-                )
-            except (OSError, TimeoutError) as e:
-                last = e
-        raise ConnectionError(f"{host}:{port} unreachable ({last})")
+        ingress = self.ingress.addresses if self.ingress else None
+        found = await resolve(host, port, ingress)
+        try:
+            return await self._dial(found)
+        except ConnectionError:
+            if self.ingress is None or not self.ingress.covers(found):
+                raise
+            # the target was an ingress address and it did not answer: the ingress may have moved
+            await self._renew_ingress()
+            tried = {(ip, p) for _, ip, p in found}
+            fresh = [
+                f
+                for f in await resolve(host, port, self.ingress.addresses)
+                if (f[1], f[2]) not in tried
+            ]
+            log.warning(
+                "egress: %s:%s did not answer at the ingress address, retrying at %s",
+                host,
+                port,
+                [ip for _, ip, _ in fresh],
+            )
+            return await self._dial(fresh)
 
     async def _connect_tunnel(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: str

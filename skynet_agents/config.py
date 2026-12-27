@@ -114,6 +114,9 @@ class Settings:
     # sandbox (ADR 0003, 0005): bwrap, proxies on Unix sockets, resources
     proxy_uds: str = ""  # e.g. /run/skynet_agents/proxy.sock; empty = no proxy (echo only)
     egress_quota_mb: int = 2048  # internet bytes per run, enforced by the in-sandbox forwarder
+    egress_ingress_host: str = (
+        ""  # EGRESS_INGRESS_HOST: whose private addresses the agent may reach
+    )
     tmpfs_mb: int = 512  # /tmp inside the sandbox is RAM: bound it
     max_file_mb: int = 500  # RLIMIT_FSIZE inside the sandbox
     max_procs: int = 256
@@ -191,6 +194,7 @@ class Settings:
             exec_max_usd=_float("EXEC_MAX_USD", 3.0),
             proxy_uds=os.environ.get("PROXY_UDS", "").strip(),
             egress_quota_mb=_int("EGRESS_QUOTA_MB", 2048),
+            egress_ingress_host=os.environ.get("EGRESS_INGRESS_HOST", "").strip(),
             tmpfs_mb=_int("TMPFS_MB", 512),
             max_file_mb=_int("MAX_FILE_MB", 500),
             max_procs=_int("MAX_PROCS", 256),

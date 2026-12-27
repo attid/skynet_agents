@@ -294,7 +294,7 @@ def create_app(
         if (
             uds_net is not None and settings.needs_sandbox()
         ):  # internet for the sandbox, internal denied
-            egress = EgressProxy(uds_net)
+            egress = EgressProxy(uds_net, ingress_host=settings.egress_ingress_host or None)
             await egress.serve()
         scheduler = Scheduler(
             registry, chats, grace_s=settings.schedule_grace_s, tick_s=settings.schedule_tick_s

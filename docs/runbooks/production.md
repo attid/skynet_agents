@@ -47,6 +47,7 @@ cp .env.example .env && chmod 600 .env && nano .env
 | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODELS` | Роутер (OpenAI-совместимый), ключ только здесь (в пес не попадает), цепочка fallback через запятую, основной первым |
 | `GIT_SYNC_ENABLED=1` | Включить синхронизацию памяти (ADR 0008) — только разрешённые файлы, после проверки на секреты |
 | `GITHUB_TOKEN` | Fine-grained PAT на закрытый репозиторий агентов (`contents: read/write`), только в env навеса |
+| `EGRESS_INGRESS_HOST` | Имя ingress, за которым стоит навес (в стеке рядом с Traefik — `traefik_traefik`): сайты владельца открываются из песа напрямую; без него — только интернет |
 
 Остальное — по умолчанию образа и `.env.example`: `LISTEN_API`, `PROXY_UDS`, `AGENTS_DIR=/agents`, `PI_PACKAGE_DIR`,
 `NODE_BIN` заданы в Dockerfile; лимиты (`LIMIT_USD_*`, `EXEC_MAX_*`), `RUN_TIMEOUT`, `SESSION_*`, `SCHEDULE_*`,
