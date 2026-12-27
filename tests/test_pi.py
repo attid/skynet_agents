@@ -90,6 +90,14 @@ def test_command_line(tmp_path: Path) -> None:
     assert not secret_in_argv(cmd)  # the task comes on stdin, the token on a memfd
 
 
+def test_memory_is_appended_only_when_the_file_exists(tmp_path: Path) -> None:
+    base = pi_command(Path("node"), Path("cli.js"), sid="c-1", model="m")
+    with_mem = pi_command(Path("node"), Path("cli.js"), sid="c-1", model="m", with_memory=True)
+    assert "--append-system-prompt" not in base
+    i = with_mem.index("--append-system-prompt")
+    assert with_mem[i + 1] == "/agent/MEMORY.md" and with_mem[:i] == base[:i]
+
+
 def test_session_ids_and_rotation(tmp_path: Path) -> None:
     assert session_id_for(CHAT) == "c-1001800264199"
     sessions = tmp_path / "sessions" / "alpha"

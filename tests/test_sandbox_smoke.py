@@ -349,6 +349,9 @@ async def test_pi_answers_inside_the_bubble(
     (s.agents_dir / "alpha" / "AGENTS.md").write_text(
         "# Альфа\nТы — агент Альфа. Рабочий пояс Europe/Podgorica.\n", encoding="utf-8"
     )
+    (s.agents_dir / "alpha" / "MEMORY.md").write_text(
+        "# Память Альфы\n\n- [2026-12-26] МАРКЕР ПАМЯТИ: выплаты по пятницам\n", encoding="utf-8"
+    )
     store = Store(s.data_dir / "db.sqlite")
     rig = PiRig(s, upstream, fake, store)
     await rig.start()
@@ -368,6 +371,7 @@ async def test_pi_answers_inside_the_bubble(
             calls and calls[-1]["auth"] == "Bearer UPSTREAM-KEY"[:12]
         )  # the proxy swapped the key
         assert "Ты — агент Альфа" in calls[-1]["system"]  # the agent's AGENTS.md is pi's context
+        assert "МАРКЕР ПАМЯТИ" in calls[-1]["system"]  # and MEMORY.md is appended every run (M4)
         assert "send_message" in calls[-1]["tools"] and "bash" in calls[-1]["tools"]
         out2 = await h.run(_pi_input(s, s.agents_dir, "e2", text="а теперь второй вопрос"))
         assert out2.meta["session"] == "continued"
@@ -463,3 +467,71 @@ async def test_whole_naves_with_pi(
         assert fake.published[0]["reply_to_message_id"] == 456
         run = app.state.store.get_run(body["request_id"])
         assert run["session"] == "c-1001800264199"
+
+
+@pytest.mark.pi
+@run_async
+async def test_pi_writes_memory_in_the_sandbox_and_the_naves_pushes_it(
+    sandbox_settings: Settings,
+    upstream: Any,
+    fake: FakeSkynet,
+    pi_runtime: tuple[Path, Path],
+    agents_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """M4 end to end: the real pi writes a memory file inside the bubble; the навес commits the
+    agent's allowed paths and pushes them to a bare repository playing GitHub."""
+    from .test_git_sync import git
+
+    fake.chats["alpha"] = [{"chat_id": -1001800264199, "title": "USDM"}]
+    (agents_dir / "alpha" / "MEMORY.md").write_text("# Память Альфы\n\n- старт\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("data/\ngithub.git/\n")
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "init")
+    origin = tmp_path / "github.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "remote", "add", "origin", str(origin))
+    git(tmp_path, "push", "-q", "-u", "origin", "main")
+    s = pi_settings(sandbox_settings, pi_runtime, git_sync_enabled=True, git_author_name="навес")
+    app = create_app(
+        s,
+        http_client=httpx.AsyncClient(transport=fake.transport()),
+        upstream_transport=httpx.ASGITransport(app=upstream),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=upstream), base_url="http://mock"
+    ) as mc:
+        r = await mc.post(
+            "/mock/behavior",
+            json={
+                "model": "mock-a",
+                "script": [
+                    {
+                        "tool": "write",
+                        "args": {
+                            "path": "/agent/memory/note.md",
+                            "content": "- [2026-12-26] факт из песа",
+                        },
+                    },
+                    {"text": "Записал в память."},
+                ],
+            },  # noqa: E231
+        )
+        assert r.status_code == 200
+    async with running(app) as c:
+        body = _body()
+        assert (
+            await c.post("/v1/messages", json=body, headers={"Authorization": f"Bearer {TOKEN}"})
+        ).status_code == 202
+        for _ in range(600):
+            if app.state.store.runs_by_status().get("posted"):
+                break
+            await asyncio.sleep(0.1)
+        await settle(app)
+        assert fake.published[0]["text"] == "Записал в память."
+        st = (await c.get("/stats")).json()["git"]
+        assert st["enabled"] and st["last_commit"]["ok"] and st["last_push"]["ok"], st
+        assert st["last_commit"]["agent"] == "alpha" and st["ahead"] == 0 and st["alerts"] == []
+    assert "факт из песа" in git(origin, "show", "main:agents/alpha/memory/note.md")
+    assert git(origin, "log", "-1", "--format=%s") == f"memory(alpha): request {body['request_id']}"

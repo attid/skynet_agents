@@ -24,6 +24,11 @@ def _float(name: str, default: float) -> float:
     return float(raw) if raw else default
 
 
+def _flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return default if not raw else raw in ("1", "true", "yes", "on")
+
+
 def _multiplier(item: str) -> tuple[str, float]:
     name, _, mult = item.partition(":")
     return name.strip(), float(mult.strip() or 1.0)
@@ -125,6 +130,14 @@ class Settings:
     max_inbox_files: int = 10  # attachments fetched for the agent per run
     short_final_chars: int = 80  # a final this short after a sent message is not published
     run_retention_days: int = 14  # runs/ and archived sessions live this long
+    # memory + GitHub (M4, ADR 0008): off until the owner turns it on; then only allowed paths,
+    # only after the secrets check
+    git_sync_enabled: bool = False
+    git_remote: str = "origin"
+    github_token: str = ""  # fine-grained PAT: the навес's env only, handed to git via GIT_ASKPASS
+    git_author_name: str = "skynet_agents"
+    git_author_email: str = "skynet_agents@users.noreply.github.com"
+    memory_max_lines: int = 150  # default; agents/<id>/config.json may override
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> Settings:
@@ -184,6 +197,14 @@ class Settings:
             max_inbox_files=_int("MAX_INBOX_FILES", 10),
             short_final_chars=_int("SHORT_FINAL_CHARS", 80),
             run_retention_days=_int("RUN_RETENTION_DAYS", 14),
+            git_sync_enabled=_flag("GIT_SYNC_ENABLED"),
+            git_remote=os.environ.get("GIT_REMOTE", "origin").strip() or "origin",
+            github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
+            git_author_name=os.environ.get("GIT_AUTHOR_NAME", "skynet_agents").strip()
+            or "skynet_agents",
+            git_author_email=os.environ.get("GIT_AUTHOR_EMAIL", "").strip()
+            or "skynet_agents@users.noreply.github.com",
+            memory_max_lines=_int("MEMORY_MAX_LINES", 150),
         )
 
     @property

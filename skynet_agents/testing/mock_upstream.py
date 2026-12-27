@@ -128,7 +128,7 @@ async def chat(request: Request):
             "roles": [m.get("role") for m in msgs][-6:],
             "system": next(
                 (
-                    m["content"][-300:]
+                    m["content"][-1500:]
                     for m in msgs
                     if m.get("role") == "system" and isinstance(m.get("content"), str)
                 ),

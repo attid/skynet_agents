@@ -28,6 +28,7 @@ from .bridge import ToolBridge
 from .config import Settings
 from .dispatcher import Dispatcher, RunTask
 from .egress import EgressProxy
+from .git_sync import GitSync
 from .harness import EchoHarness, Harness
 from .pi import PiHarness
 from .probe import ProbeHarness
@@ -200,7 +201,11 @@ def create_app(
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     store = Store(settings.data_dir / "skynet_agents.db")
-    registry = AgentRegistry(settings.agents_dir, default_error_reply=settings.error_reply)
+    registry = AgentRegistry(
+        settings.agents_dir,
+        default_error_reply=settings.error_reply,
+        default_memory_max_lines=settings.memory_max_lines,
+    )
     try:
         agents = registry.load()
     except AgentConfigError as e:
@@ -271,6 +276,10 @@ def create_app(
 
         daily_task = asyncio.create_task(daily(), name="retention")
 
+        git = GitSync(settings)
+        await git.probe()  # off, or where the repository and its remote are
+        log.info("memory sync: %s (%s)", "on" if git.enabled else "off", git.reason)
+
         async def run_once(task: RunTask) -> str:
             return await run_task(
                 task,
@@ -280,6 +289,7 @@ def create_app(
                 registry=registry,
                 harness=run_harness,
                 chats=chats,
+                git=git,
             )
 
         dispatcher = Dispatcher(run_once, max_concurrent=settings.max_concurrent_runs)
@@ -288,6 +298,7 @@ def create_app(
         app.state.egress = egress
         app.state.harness = run_harness
         app.state.bridge = bridge
+        app.state.git = git
         try:
             yield
         finally:
@@ -371,6 +382,7 @@ def create_app(
         dispatcher: Dispatcher = request.app.state.dispatcher
         egress: EgressProxy | None = getattr(request.app.state, "egress", None)
         bridge: ToolBridge | None = getattr(request.app.state, "bridge", None)
+        git: GitSync | None = getattr(request.app.state, "git", None)
         return {
             "agents": sorted(a.agent_id for a in registry.all()),
             "runs": store.runs_by_status(),
@@ -382,6 +394,7 @@ def create_app(
             "harness": getattr(request.app.state, "harness", None).name,
             "egress": egress.counters.as_dict() if egress else None,
             "tools": bridge.counters.as_dict() if bridge else None,
+            "git": await git.status() if git else None,
         }
 
     return app

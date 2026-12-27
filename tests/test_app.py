@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -195,6 +196,37 @@ def test_prune_artifacts_keeps_recent_runs_and_live_sessions(tmp_path: Path) -> 
     assert not old_run.exists() and new_run.exists()
     assert not (archive / "old.jsonl").exists() and (archive / "fresh.jsonl").exists()
     assert live.exists()  # a live session is never pruned, however old
+
+
+@run_async
+async def test_stats_report_git_and_the_registry_follows_the_agent(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(settings, http_client=_http(fake), harness=_Boom())
+    async with running(app) as c:
+        st = (await c.get("/stats")).json()
+        assert st["git"] == {"enabled": False, "reason": "disabled", "alerts": []}
+        cfg = settings.agents_dir / "alpha" / "config.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "agent_id": "alpha",
+                    "display_name": "А",
+                    "timezone": "UTC",
+                    "error_reply": "правка из песа",
+                },
+                ensure_ascii=False,
+            ),  # noqa: E231
+            encoding="utf-8",
+        )
+        assert (await c.post("/v1/messages", json=task_body(), headers=AUTH)).status_code == 202
+        await settle(app)
+        assert fake.published[-1]["text"] == "правка из песа"  # no restart needed
+
+
+class _Boom:
+    name = "boom"
+
+    async def run(self, inp: HarnessInput) -> HarnessOutput:
+        raise RuntimeError("boom")
 
 
 @run_async

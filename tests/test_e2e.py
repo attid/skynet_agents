@@ -1,7 +1,7 @@
 """End to end (`just smoke`): the real навес process against the mock Skynet process on localhost —
 intake, answer, repeat, refused markup, failed delivery, Skynet down, clean stop. Process boundaries
-included: uvicorn, lifespan, signals, the SQLite file. The tests run in file order on one pair of
-processes (module fixtures)."""
+included: uvicorn, lifespan, signals, the SQLite file. The first six tests run in file order on one
+pair of processes (module fixtures); the seventh starts its own pair with memory sync on."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ from typing import Any
 import pytest
 
 from skynet_agents.config import ROOT
+
+from .test_git_sync import git
 
 pytestmark = pytest.mark.e2e
 
@@ -261,3 +263,82 @@ def test_06_sigterm_stops_cleanly(harness: Any, mock: Any) -> None:
     finally:
         db.close()
     assert statuses == {"posted", "duplicate", "publish_failed"}  # nothing left "running"
+
+
+@pytest.fixture(scope="module")
+def git_harness(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """A навес process with GIT_SYNC_ENABLED=1: agents/ inside a repository whose origin is a
+    bare repository playing GitHub, where the owner has just edited the agent's memory."""
+    tmp = tmp_path_factory.mktemp("githarness")
+    port = free_port()
+    mock = Proc(
+        [
+            sys.executable,
+            "scripts/mock_skynet.py",
+            "--port",
+            str(port),
+            "--token",
+            TOKEN,
+            "--agent",
+            f"vasya={CHAT}",
+        ],
+        {**os.environ, "PYTHONPATH": str(ROOT)},
+        tmp / "mock.log",
+    )
+    base = f"http://127.0.0.1:{port}"
+    wait_up(f"{base}/__mock/health")
+    repo, agents, origin = tmp / "repo", tmp / "repo" / "agents", tmp / "github.git"
+    vasya = agents / "vasya"
+    vasya.mkdir(parents=True)
+    (vasya / "config.json").write_text(
+        json.dumps({"agent_id": "vasya", "display_name": "Вася", "timezone": "Europe/Podgorica"}),
+        encoding="utf-8",
+    )
+    (vasya / "AGENTS.md").write_text("# Вася\n", encoding="utf-8")
+    (vasya / "MEMORY.md").write_text("# Память\n\n- [2026-12-26] старт\n", encoding="utf-8")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "init")
+    git(tmp, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "-q", "-u", "origin", "main")
+    owner = tmp / "owner"
+    git(tmp, "clone", "-q", str(origin), str(owner))
+    (owner / "agents/vasya/MEMORY.md").write_text(
+        "# Память\n\n- [2026-12-27] правка владельца на GitHub\n", encoding="utf-8"
+    )
+    git(owner, "commit", "-qam", "owner")
+    git(owner, "push", "-q")
+    port = free_port()
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT),
+        "AGENTS_AUTH_TOKEN": TOKEN,
+        "SKYNET_API_URL": base,
+        "AGENTS_DIR": str(agents),
+        "DATA_DIR": str(tmp / "data"),
+        "LISTEN_API": f"127.0.0.1:{port}",
+        "GIT_SYNC_ENABLED": "1",
+        "GIT_AUTHOR_NAME": "e2e",
+        "LOG_LEVEL": "INFO",
+    }
+    proc = Proc([sys.executable, "-m", "skynet_agents"], env, tmp / "harness.log")
+    url = f"http://127.0.0.1:{port}"
+    wait_up(f"{url}/health")
+    yield (url, proc, vasya / "MEMORY.md", origin, tmp / "harness.log")
+    proc.stop()
+    mock.stop()
+
+
+def test_07_memory_is_synced_by_the_real_process(git_harness: Any) -> None:
+    url, proc, memory_md, origin, log_path = git_harness
+    assert "правка владельца" not in memory_md.read_text()  # only on "GitHub" so far
+    assert http("POST", f"{url}/v1/messages", task("e2e0007"), AUTH)[0] == 202
+    wait_for(lambda: runs(url).get("posted") == 1, "run posted")
+    # pulled by the навес process before the run: the agent started from the owner's version
+    assert "правка владельца на GitHub" in memory_md.read_text()
+    st = http("GET", f"{url}/stats")[1]["git"]
+    assert st["enabled"] and st["reason"] == "ok" and st["branch"] == "main"
+    assert st["last_pull"]["ok"] and st["last_push"]["ok"] and st["ahead"] == 0
+    assert st["alerts"] == [] and TOKEN not in log_path.read_text(encoding="utf-8")
+    assert proc.p.poll() is None

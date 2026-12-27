@@ -15,6 +15,7 @@ from typing import Any
 from .agents import AgentRegistry
 from .config import Settings
 from .dispatcher import RunTask
+from .git_sync import GitSync
 from .harness import (
     Harness,
     HarnessInput,
@@ -137,7 +138,9 @@ async def run_task(
     registry: AgentRegistry,
     harness: Harness,
     chats: ChatCache,
+    git: GitSync | None = None,
 ) -> str:
+    registry.refresh()  # the agent may have edited its config.json in the sandbox (M4)
     agent = registry.get(task.agent)
     if agent is None:  # removed between intake and run
         store.finish_run(task.exec_id, status="error", error="agent_unknown")
@@ -154,6 +157,7 @@ async def run_task(
     )
     try:
         titles = await chats.titles(task.agent)  # never raises: a missing title is not a failure
+        await _git_step(git, "before_run", agent)  # the owner's edits come down first (M4)
         inp = HarnessInput(
             agent=agent,
             request_id=task.request_id,
@@ -176,6 +180,7 @@ async def run_task(
             ),
             inbox=inbox,
             outbox=outbox,
+            notes=memory_notes(git, agent),
         )
         try:
             inp.files = await fetch_inbox(client, inp, inbox, max_files=settings.max_inbox_files)
@@ -256,4 +261,28 @@ async def run_task(
         status,
         ",".join(results) or "nothing",
     )
+    await _git_step(git, "after_run", agent, task.request_id)  # memory goes up last (M4)
     return status
+
+
+async def _git_step(git: GitSync | None, method: str, agent: Any, *args: Any) -> None:
+    """Git never fails a run: the chat already has its answer by the time memory is committed."""
+    if git is None or not git.enabled:
+        return
+    try:
+        await getattr(git, method)(agent, *args)
+    except Exception as e:  # noqa: BLE001
+        log.error("agent=%s git %s: %r", getattr(agent, "agent_id", "?"), method, e)
+
+
+def memory_notes(git: GitSync | None, agent: Any) -> list[str]:
+    """What the agent should know about its memory before it starts (spec §4.10)."""
+    if git is None or not git.enabled:
+        return []
+    st = git.memory_status(agent)
+    if not st["oversized"]:
+        return []
+    return [
+        f"- `MEMORY.md` — {st['lines']} строк при лимите {st['limit']}: "
+        "сократи его до лимита в этом прогоне (индекс — короткий, детали — в `memory/`)."
+    ]

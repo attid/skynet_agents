@@ -32,6 +32,7 @@ from .sandbox import (
 log = logging.getLogger("skynet_agents.pi")
 
 PROVIDER = "skynet-agents"
+SANDBOX_MEMORY = "/agent/MEMORY.md"  # appended to the system prompt each run (spec §4.10)
 PI_FLAGS = (
     "--mode",
     "json",
@@ -139,8 +140,13 @@ def write_pi_agent_dir(run_dir: Path, settings: Settings) -> Path:
     return d
 
 
-def pi_command(node: Path, cli: Path, *, sid: str, model: str) -> list[str]:
-    return [
+def pi_command(
+    node: Path, cli: Path, *, sid: str, model: str, with_memory: bool = False
+) -> list[str]:
+    """The pi process: cwd is the agent's folder (its AGENTS.md is pi's context file); the task
+    comes on stdin. `with_memory` appends MEMORY.md to the system prompt — pi loads only
+    AGENTS.md/CLAUDE.md by itself, and the memory index must be there every run."""
+    cmd = [
         str(node),
         str(cli),
         "--agent-dir",
@@ -151,8 +157,10 @@ def pi_command(node: Path, cli: Path, *, sid: str, model: str) -> list[str]:
         sid,
         "--model",
         f"{PROVIDER}/{model}",
-        *PI_FLAGS,
     ]
+    if with_memory:
+        cmd += ["--append-system-prompt", SANDBOX_MEMORY]
+    return cmd + list(PI_FLAGS)
 
 
 @dataclass
@@ -266,7 +274,13 @@ class PiHarness:
         )
         self.bridge.register(inp.exec_id, run_dir=inp.run_dir, agent_dir=inp.agent.directory)
         write_pi_agent_dir(inp.run_dir, s)
-        command = pi_command(self.node, self.cli, sid=sid, model=s.llm_models[0])
+        command = pi_command(
+            self.node,
+            self.cli,
+            sid=sid,
+            model=s.llm_models[0],
+            with_memory=(inp.agent.directory / "MEMORY.md").is_file(),
+        )
         spec = SandboxSpec(
             agent_dir=inp.agent.directory,
             run_dir=inp.run_dir,

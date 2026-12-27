@@ -1,9 +1,10 @@
 # skynet_agents — архитектура (живая карта)
 
 Что реально построено на 2026-12-26: **M1** (приём задач, диспетчер, раннер, клиент API Skynet, SQLite),
-**M2** (пес, LLM-прокси, egress-прокси, щуп) и **M3** (pi в песе за интерфейсом `Harness`, мост
-инструментов Skynet, сессии, файлы, история). Память и git-синхронизация, расписание, Docker, CI — не
-реализованы: `spec.md` §5, открытые вопросы — `backlog.md`, решения — `adr/`. Изменение контракта,
+**M2** (пес, LLM-прокси, egress-прокси, щуп), **M3** (pi в песе за интерфейсом `Harness`, мост
+инструментов Skynet, сессии, файлы, история) и **M4** (память в каждом прогоне, синхронизация с GitHub
+через навес, проверка на секреты). Расписание, Docker, CI — не реализованы: `spec.md` §5, открытые
+вопросы — `backlog.md`, решения — `adr/`. Изменение контракта,
 владения данными или потока обязано обновлять этот файл в том же изменении (`AGENTS.md` §1).
 
 ## 1. Компоненты
@@ -36,10 +37,12 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 | **proxy** | `skynet_agents/proxy.py` | LLM-прокси на UDS — единственный держатель `LLM_API_KEY` (ADR 0002): scoped-токен `{agent, user, exec, exp, + claims моста}`, fallback по `LLM_MODELS` до первого байта, SSE-транзит, `usage`, окна USD по автору и бюджет прогона (ADR 0004) |
 | **egress** | `skynet_agents/egress.py` | forward-proxy на UDS (ADR 0003): CONNECT и absolute-form, все адреса после DNS `is_global`, подключение к проверенному IP, счётчики в `/stats` |
 | **probe** | `skynet_agents/probe.py` + `scripts/sandbox_probe.py` | `ProbeHarness`: щуп в песе без LLM — изоляция, монтирования, оба прокси, ресурсы; отчёт JSON как ответ (`just smoke-sandbox`) |
-| **agents** | `skynet_agents/agents.py` | реестр из `agents/*/config.json` (`agent_id` = имя папки; `_template` и папки без конфига пропускаются): имя, пояс, `error_reply` |
+| **agents** | `skynet_agents/agents.py` | реестр из `agents/*/config.json` (`agent_id` = имя папки; `_template` и папки без конфига пропускаются): имя, пояс, `error_reply`, `memory_max_lines`; `refresh()` перед каждым прогоном — правка агентом своего `config.json` действует без перезапуска, сломанный файл держит предыдущий хороший конфиг |
+| **git_sync** | `skynet_agents/git_sync.py` | память ↔ GitHub (ADR 0008): выключено, пока `GIT_SYNC_ENABLED=1`; `before_run` — `pull --rebase --autostash -X theirs`; `after_run` — `add` разрешённых путей агента → `secrets_check` → коммит только этих путей (`memory(<agent>): request <id>`) → `push` (включая отложенные коммиты); всё под одним lock; любая ошибка — алерт в `/stats`, не сбой прогона |
+| **secrets_check** | `skynet_agents/secrets_check.py` | deny-list перед коммитом: точные значения секретов навеса + формы токенов; бинарные и >1 МиБ файлы не коммитятся; находка — файл, строка, имя паттерна, без значения |
 | **skynet** | `skynet_agents/skynet.py` | клиент API: `chats`, `publish_text`, `publish_file` (multipart), `history`, `download_file`; повторы по контракту (транспорт/5xx — тот же `message_id`; `duplicate` — результат; 4xx без повтора). `ChatCache` — названия и состав чатов агента |
 | **store** | `skynet_agents/store.py` | SQLite WAL, миграции по `PRAGMA user_version` (3): `runs` (+ `session`), `messages_out`, `usage` |
-| **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует; `pi_runtime()` (fail-closed), `sandbox_runtime_paths` по умолчанию — Python + Node + `PI_PACKAGE_DIR` |
+| **config** | `skynet_agents/config.py` | `Settings` из env; без `AGENTS_AUTH_TOKEN` навес не стартует; `pi_runtime()` (fail-closed), `sandbox_runtime_paths` по умолчанию — Python + Node + `PI_PACKAGE_DIR`; `git_sync_*`, `memory_max_lines` |
 | **эмуляторы** | `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | API агента по контракту и OpenAI-совместимый роутер (в т.ч. сценарии с вызовами инструментов) — в тестах и отдельными процессами; навес их не импортирует |
 
 ## 2. Поток прогона
@@ -49,13 +52,17 @@ Skynet ──POST /v1/messages──►  app (FastAPI, LISTEN_API)  ──► di
 3. Раннер: названия чатов → вложения обращения (и альбом) в `runs/<exec>/inbox/` → `task.md` (заголовок,
    каталоги, файлы, правила) → харнесс с таймаутом. Для pi — `SandboxSpec` (папка агента, каталог прогона,
    сессии агента, runtime-пути, три UDS, квоты), `bwrap.argv` и `events.jsonl` в артефактах.
-4. pi в песе: системный промпт pi + `AGENTS.md` агента; задача — единственный prompt; модель — только через
-   прокси; действия в чате — только через мост (`agent` и чат подставляет навес).
+4. До харнесса: `pull` памяти из GitHub (если включено; правка владельца — уже в песе). pi в песе: системный
+   промпт pi + `AGENTS.md` агента + `MEMORY.md` (`--append-system-prompt`); задача — единственный prompt;
+   модель — только через прокси; действия в чате — только через мост (`agent` и чат подставляет навес);
+   память — пишет в `/agent` (rw).
 5. Ответ: правило финала (пустой после отправленного — ничего; короткий после отправленного — ничего; иначе
    `render_parts`), затем файлы из `outbox/`. Каждая публикация — свой `message_id`, первая — с
    `reply_to_message_id` задачи (если агент ещё ничего не отправил); `parse_mode: html`; при `400` — plain.
 6. Статусы: `posted`, `duplicate`, `error` (`error_reply` опубликован), `limit` (429 от прокси, `error_reply`),
    `publish_failed`, `dropped`. Всё в `runs`/`messages_out` и в `/stats`.
+7. После прогона: коммит разрешённых файлов агента (если чисто от секретов) и `push` — в репозиторий, где лежит
+   `AGENTS_DIR` (клон `skynet_agents`; в проде — volume-клон того же репозитория).
 
 ## 3. Пес (ADR 0003, 0005, 0007)
 
@@ -100,14 +107,26 @@ LLM_MODELS>`; 429 от прокси превращается навесом в �
 `SESSION_MAX_CONTEXT_TOKENS` + 16384, встроенное сжатие (`keepRecentTokens` 20000). Ретеншн: `runs/` и
 `archive/` старше `RUN_RETENTION_DAYS` удаляются при старте и раз в сутки; живые сессии не трогаются.
 
-## 7. Хранилище (SQLite, `DATA_DIR/skynet_agents.db`)
+## 7. Память и GitHub (ADR 0008)
+
+Репозиторий — то дерево, где лежит `AGENTS_DIR` (`git rev-parse --show-toplevel`), remote `GIT_REMOTE`
+(`origin`). Разрешённые пути: `AGENTS.md`, `MEMORY.md`, `config.json`, `schedule.json`, `memory/**`,
+`skills/**` внутри `agents/<agent_id>/`; остальное (`.secrets/`, `.pi/`, черновики) не коммитится, только
+считается (`git.untracked`). Выключено по умолчанию (`GIT_SYNC_ENABLED`), гаснет без репозитория или remote.
+`MEMORY.md` длиннее `memory_max_lines` — алерт `memory_oversized` и раздел «Состояние памяти» в следующей
+задаче. Токен `GITHUB_TOKEN` — только в env навеса, к git через `GIT_ASKPASS=scripts/git_askpass.py`; git
+работает с минимальным env (без токена Skynet и ключа LLM). `/stats.git`: `enabled`, `reason`, `branch`,
+`remote`, `last_pull`, `last_commit`, `last_push`, `ahead`, `untracked`, `alerts` (`pull_failed`,
+`stash_kept`, `secret_refused`, `binary`, `too_large`, `push_failed`, `memory_oversized`).
+
+## 8. Хранилище (SQLite, `DATA_DIR/skynet_agents.db`)
 
 `runs` (`request_id`, `exec_id`, `agent`, `chat_id`, `thread_id`, `source`, `status`, `started`, `finished`,
 `error`, `session`), `messages_out` (`kind` html|plain|file), `usage` — схема только в `store.py`. Артефакты
 `runs/<exec>/{task.md, work/, inbox/, outbox/, pi-agent/, events.jsonl, stderr.log, bwrap.argv}`. Токен и
 тексты переписки в лог не пишутся.
 
-## 8. Конфигурация (`.env`, не в репо)
+## 9. Конфигурация (`.env`, не в репо)
 
 `AGENTS_AUTH_TOKEN` (обязателен), `SKYNET_API_URL`, `PUBLISH_RETRIES`, `MAX_TEXT_CHARS`, `AGENTS_DIR`,
 `DATA_DIR`, `LISTEN_API`, `MAX_CONCURRENT_RUNS`, `RUN_TIMEOUT`, `ERROR_REPLY`, `SKYNET_AGENTS_HARNESS`
@@ -116,18 +135,20 @@ LLM_MODELS>`; 429 от прокси превращается навесом в �
 (мост — `<PROXY_UDS>.tools`; egress — `EGRESS_UDS` или `<PROXY_UDS>.net`), `EGRESS_QUOTA_MB`, `TMPFS_MB`,
 `MAX_FILE_MB`, `MAX_PROCS`, `SANDBOX_RUNTIME_PATHS`, `PI_PACKAGE_DIR`, `PI_CLI`, `NODE_BIN`,
 `SESSION_IDLE_TTL_H`, `SESSION_MAX_CONTEXT_TOKENS`, `MAX_INBOX_FILES`, `SHORT_FINAL_CHARS`,
-`RUN_RETENTION_DAYS`. Полный список — `.env.example`.
+`RUN_RETENTION_DAYS`, `GIT_SYNC_ENABLED`, `GIT_REMOTE`, `GITHUB_TOKEN`, `GIT_AUTHOR_NAME/EMAIL`,
+`MEMORY_MAX_LINES`. Полный список — `.env.example`.
 
-## 9. Проверки
+## 10. Проверки
 
 `just lint`, `just test` (без сети: эмуляторы через `httpx.ASGITransport`; при наличии `bwrap` — и настоящий
 пес, при наличии pi — и настоящий pi), `ruff format --check`, `just smoke` (6 сквозных: процесс навеса против
 процесса эмулятора), `just smoke-sandbox` (настоящий bwrap: щуп → форвардеры → прокси → мок-роутер),
-`just smoke-pi` (настоящий pi в настоящем bwrap: ответ через прокси с `AGENTS.md` агента в промпте,
-`send_message` и `get_history` через мост, продолжение сессии, `limit`, весь навес). Мок доказывает механику, не
-интеграцию: живая проба против настоящего Skynet — только на проде, владельцем (`just probe <agent> --chat-id <id>`).
+`just smoke-pi` (настоящий pi в настоящем bwrap: ответ через прокси с `AGENTS.md` и `MEMORY.md` агента в
+промпте, `send_message` и `get_history` через мост, продолжение сессии, `limit`, память из песа → GitHub,
+весь навес). Git в тестах — временные репозитории с bare-«GitHub» (локальный путь). Мок доказывает механику, не
+интеграцию: живая проба против настоящего Skynet и GitHub — только на проде, владельцем.
 
-## 10. Чего нет (следующие этапы — `spec.md` §5)
+## 11. Чего нет (следующие этапы — `spec.md` §5)
 
-Память и git-синхронизация (M4); расписание, Docker, CI, runbook, README «запустить локально» (M5); скиллы
-и расширения агентов, пред-проверка лимита до запуска песа — `backlog.md`.
+Расписание, Docker-образ и volume-клон, CI, runbook, README «запустить локально» (M5); скиллы и расширения
+агентов, секреты агентов, пред-проверка лимита до запуска песа,дополнительные шаблоны deny-list — `backlog.md`.

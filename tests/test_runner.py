@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 from typing import Any
 
 import httpx
@@ -58,6 +59,7 @@ async def run(
     fake: FakeSkynet,
     harness: Harness | None = None,
     task=None,  # type: ignore[no-untyped-def]
+    git=None,  # type: ignore[no-untyped-def]
 ) -> tuple[str, Store]:
     task = task or make_task()
     store = Store(settings.data_dir / "db.sqlite")
@@ -83,6 +85,7 @@ async def run(
             registry=registry,
             harness=harness or EchoHarness(),
             chats=ChatCache(client),
+            git=git,
         )
     finally:
         await http.aclose()
@@ -411,3 +414,113 @@ async def test_oversized_outbox_only_still_answers(settings, fake, tmp_path) -> 
         assert runner.MAX_FILE_BYTES == monkey_size
     assert status == "error" and fake.published[0]["text"].startswith("Альфа:")
     assert store.get_run(make_task().request_id)["error"] == "nothing was published"
+
+
+# -- M4: memory sync around the run, the registry reload --------------------------------------
+
+
+class RecordingGit:
+    enabled = True
+
+    def __init__(self, oversized: bool = False) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.oversized = oversized
+
+    async def before_run(self, agent: Any) -> None:
+        self.calls.append(("before", agent.agent_id, agent.error_reply))
+
+    async def after_run(self, agent: Any, request_id: str | None = None) -> None:
+        self.calls.append(("after", agent.agent_id, request_id))
+
+    def memory_status(self, agent: Any) -> dict[str, Any]:
+        return {"lines": 160 if self.oversized else 10, "limit": 150, "oversized": self.oversized}
+
+
+@run_async
+async def test_git_runs_around_the_run_and_the_memory_notice(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    g = RecordingGit(oversized=True)
+    task = make_task()
+    status, _ = await run(settings, fake, task=task, git=g)
+    assert status == "posted"
+    assert g.calls == [
+        ("before", "alpha", "Альфа: не смог ответить."),
+        ("after", "alpha", task.request_id),
+    ]
+    task_md = (settings.data_dir / "runs" / task.exec_id / "task.md").read_text()
+    assert (
+        "## Состояние памяти и синхронизации" in task_md and "160 строк при лимите 150" in task_md
+    )
+    g2 = RecordingGit()
+    task2 = make_task()
+    await run(settings, fake, task=task2, git=g2)
+    assert (
+        "Состояние памяти"
+        not in (settings.data_dir / "runs" / task2.exec_id / "task.md").read_text()
+    )
+
+
+@run_async
+async def test_a_broken_git_never_fails_the_run(settings, fake) -> None:  # type: ignore[no-untyped-def]
+    class Broken:
+        enabled = True
+
+        async def before_run(self, agent: Any) -> None:
+            raise RuntimeError("git exploded")
+
+        async def after_run(self, agent: Any, request_id: str | None = None) -> None:
+            raise RuntimeError("git exploded")
+
+        def memory_status(self, agent: Any) -> dict[str, Any]:
+            return {"oversized": False}
+
+    status, _ = await run(settings, fake, git=Broken())
+    assert status == "posted"
+
+
+@run_async
+async def test_registry_reload_sees_the_agents_edit_and_survives_a_broken_config(
+    settings,
+    fake,  # type: ignore[no-untyped-def]
+) -> None:
+    cfg = settings.agents_dir / "alpha" / "config.json"
+    data = json.loads(cfg.read_text())
+    data["error_reply"] = "Альфа: новый ответ из песа."
+    data["memory_max_lines"] = 30
+    cfg.write_text(json.dumps(data, ensure_ascii=False))
+    status, _ = await run(settings, fake, harness=FailingHarness())
+    assert status == "error" and fake.published[-1]["text"] == "Альфа: новый ответ из песа."
+    registry = AgentRegistry(settings.agents_dir)
+    registry.refresh()
+    assert (
+        registry.get("alpha").memory_max_lines == 30
+        and registry.get("beta").memory_max_lines == 150
+    )
+    registry = AgentRegistry(settings.agents_dir, default_error_reply=settings.error_reply)
+    registry.load()
+    cfg.write_text("{not json")  # the agent broke its own config: the previous good one stays
+    registry.refresh()
+    assert registry.get("alpha").error_reply == "Альфа: новый ответ из песа."
+    task = make_task()
+    store = Store(settings.data_dir / "db.sqlite")
+    store.claim_request(
+        request_id=task.request_id,
+        exec_id=task.exec_id,
+        agent="alpha",
+        chat_id=task.chat_id,
+        thread_id=None,
+        source="webhook",  # noqa: E231
+    )
+    http = httpx.AsyncClient(transport=fake.transport())
+    try:
+        status = await run_task(
+            task,
+            client=SkynetClient(settings.skynet_api_url, TOKEN, http),
+            store=store,
+            settings=settings,
+            registry=registry,
+            harness=FailingHarness(),
+            chats=ChatCache(client=None),  # noqa: E231
+        )
+    finally:
+        await http.aclose()
+    assert status == "error" and fake.published[-1]["text"] == "Альфа: новый ответ из песа."

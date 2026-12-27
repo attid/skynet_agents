@@ -16,7 +16,7 @@ Harness («навес») для внешних агентов Skynet: один �
 - [x] эмулятор Skynet по контракту + сквозной `just smoke` — `docs/plans/2026-12-26-mock-skynet.md`
 - [x] **M2** пес: bwrap с двумя rw-монтированиями, LLM-прокси (ключ, fallback, usage, лимиты), egress-прокси, щуп, `just smoke-sandbox`, ADR 0002–0005 — `docs/plans/2026-12-26-m2.md`
 - [x] **M3** pi за интерфейсом (в песе), инструменты Skynet через мост навеса, сессии (TTL, сжатие), файлы вход/выход, история, `just smoke-pi`, ADR 0006–0007 — `docs/plans/2026-12-26-m3.md`
-- [ ] **M4** память и git-синхронизация
+- [x] **M4** память: `MEMORY.md` в каждом прогоне, синхронизация с GitHub через навес (выключена по умолчанию, разрешённые пути, deny-list секретов, конфликт — приоритет агента), ADR 0008 — `docs/plans/2026-12-26-m4.md`
 - [ ] **M5** расписание, «запустить локально», Docker, CI, runbook
 
 ## Layout
@@ -29,7 +29,7 @@ Harness («навес») для внешних агентов Skynet: один �
 | `docs/contracts/` | Контракт Skynet ↔ Harness (копия, только чтение) |
 | `docs/backlog.md`, `docs/plans/`, `docs/adr/` | Открытые вопросы, планы с критериями, решения |
 | `docs/runbooks/production.md` | Прод |
-| `skynet_agents/` | Код навеса: app, dispatcher, runner, harness, sandbox (bwrap), forwarder, proxy (LLM), egress, bridge (инструменты), pi, publish, probe, agents, skynet, store, config; `skynet_tools.js` — расширение pi |
+| `skynet_agents/` | Код навеса: app, dispatcher, runner, harness, sandbox (bwrap), forwarder, proxy (LLM), egress, bridge (инструменты), pi, publish, git_sync, secrets_check, probe, agents, skynet, store, config; `skynet_tools.js` — расширение pi |
 | `agents/` | Файлы агентов: `agents/<agent_id>/` на каждого и шаблон `_template/` |
 | `skynet_agents/testing/`, `scripts/mock_skynet.py`, `scripts/mock_upstream.py` | Эмулятор Skynet по контракту и мок-роутер OpenAI: в тестах и отдельными процессами (`just mock`, `just mock-router`) |
 | `justfile` | Операционные команды (`just`, `just lint`, `just test`, `just smoke`, `just smoke-sandbox`, `just smoke-pi`) |
@@ -59,7 +59,8 @@ Skynet присылает задачу на `POST /v1/messages` → навес �
 сессию; модель — только через LLM-прокси навеса) → финальный текст прогона уходит в чат всегда
 (Markdown → HTML Telegram, части ≤16 000, повторы тем же `message_id`), промежуточные сообщения и файлы —
 через инструменты `send_message` / `send_file` (мост навеса), файлы из `outbox/` — после ответа → изменения
-памяти агента коммитятся и уходят в GitHub (M4). Факты — `docs/architecture.md`, требования — `docs/spec.md`.
+памяти агента навес коммитит и отправляет в GitHub (только разрешённые файлы, только после проверки на секреты;
+выключено, пока в `.env` не стоит `GIT_SYNC_ENABLED=1`). Факты — `docs/architecture.md`, требования — `docs/spec.md`.
 
 ## Запустить агента локально (для участника чата)
 
